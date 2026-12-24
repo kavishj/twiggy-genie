@@ -4,6 +4,8 @@
 flowchart LR
     Browser -->|Chat SSE| Genie
     Genie -->|Streamable HTTP| MCP
+    Genie -->|Conversation context and tools| Provider[Model provider]
+    Genie -.->|Optional metadata| LangSmith
     External[External MCP client] -->|Bearer token| MCP
     MCP --> Commerce
     REST[Twiggy REST API] --> Commerce
@@ -39,7 +41,13 @@ When Genie needs an item, quantity or replacement before editing a cart, it keep
 
 Genie resolves stated allergies before searching or changing the cart. It asks one question when the allergen is missing or the catalogue cannot verify it. Recognized allergens apply for the chat session and are included in cart writes. Checkout evaluates them alongside saved cart and profile restrictions, including when the user mentions an allergy after an item has already been added.
 
-The optional model converts otherwise unrecognized messages into a validated set of food terms. Genie sends the user's message to the configured provider when this fallback is needed. Dataset descriptions, profile data, confirmation IDs and tool outputs stay within Twiggy. The model has no access to checkout.
+Genie uses the rules interpreter in a keyless setup. In model mode, it sends bounded conversation context, eligible tool contracts and relevant tool results to a configurable OpenAI-compatible provider. The model selects tools and streams conversational replies. Genie validates arguments and executes calls sequentially within turn limits. Catalogue descriptions are excluded from tool results. Cart writes pass through the same restriction checks and commerce transactions as external MCP writes.
+
+The model can request a checkout preview. Genie renders the actual basket and waits for explicit approval. The server owns preview IDs, high-total acknowledgement and placement. It binds approval to the current review and can place a confirmed order without a model call. The browser receives tool activity, cart updates and authoritative checkout results over SSE.
+
+When a provider call fails, Genie ends the turn. If a write may have succeeded, it reads persisted state to report what is known. The next user message starts a new turn. The eval checks the `mode` event for every turn and aggregates `usage` events across the conversation. A deterministic approval turn can have a model-mode label with no model usage.
+
+LangSmith tracing is an optional, best-effort export of a turn span and its model and MCP child spans. It records allowlisted identifiers, timing, outcome categories and available usage. Chat text, profile fields, tool payloads, addresses, allergens, bearer tokens and confirmation IDs are excluded.
 
 ## REST surface
 

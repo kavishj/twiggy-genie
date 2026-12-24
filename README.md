@@ -15,7 +15,21 @@ Open [Genie](http://127.0.0.1:3000), create an account and enter your delivery p
 
 SQLite stores accounts, sessions, carts, previews and orders in `.local/twiggy.sqlite`. Set `TWIGGY_DB` to change the path. Add coordinates in the profile when known. Without coordinates, delivery estimates use the selected city's centre.
 
-The built-in interpreter runs without an API key. To enable a model for requests it cannot interpret, copy `.env.example` to `.env` and set `GENIE_API_KEY`, `GENIE_MODEL` and, for another OpenAI-compatible provider, `GENIE_API_BASE`. The model can extract requested food terms. The server decides which tools to call and handles approvals.
+## Configure model mode
+
+Genie uses its built-in rules when `GENIE_API_KEY` is unset. To enable model mode, copy `.env.example` to `.env`, set the following values and restart the server. Use a provider and model that support streaming and native tool calling on an OpenAI-compatible Chat Completions endpoint. This Groq configuration was used for the provider validation.
+
+```dotenv
+GENIE_API_BASE=https://api.groq.com/openai/v1
+GENIE_API_KEY=<your Groq API key>
+GENIE_MODEL=openai/gpt-oss-120b
+```
+
+The model selects eligible Twiggy MCP tools and uses their results to answer in chat. Twiggy validates tool calls, enforces cart restrictions and prepares the authoritative checkout preview. The server handles explicit approval and places the order. Orders above ₹2,000 require a high-total acknowledgement and then a separate approval of the refreshed preview. If the provider fails, Genie ends the turn and reports saved state when a write may have occurred.
+
+LangSmith trace delivery is opt-in. Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY` and optionally `LANGSMITH_PROJECT`. Traces contain operational metadata such as the mode, model, tool names, timing, status, token counts and cost. Chat text, profile values, tool inputs and outputs, and credentials are excluded from traces. The model provider receives the conversation context and the tool data it needs to answer.
+
+Orders and delivery are simulated. Allergy checks use the supplied catalogue’s ingredient tags and names. The catalogue has limited inventory and provides no cross-contact information.
 
 ## Connect an MCP client
 
@@ -57,25 +71,30 @@ Review the cart from `preview_order` and wait for explicit approval before calli
 
 ```sh
 npm test
-npm run eval
+npm run eval -- --mode rules
+npm run eval -- --mode model
 ```
 
-The eval runs all 40 dataset intents through Genie and the real MCP endpoint. It starts an isolated in-memory server by default. Set `EVAL_BASE_URL` to use a running test instance.
+The eval runs all 40 dataset intents through Genie and the real MCP endpoint and reports two additional smoke cases separately. The default mode is `rules`. The runner starts an isolated in-memory server by default and uses `GENIE_API_KEY` only in model mode. Set `EVAL_BASE_URL` to use a running test instance in the requested mode, and set `EVAL_TOKEN_KEY` when the instance requires it. The runner checks the mode on every chat turn and requires successful model usage telemetry for a live report.
+
+Use `--case 1` or `--case smoke-quantity` for a partial run. Repeat `--case` to select several cases. Use `--delay-ms 7000` or `EVAL_DELAY_MS` to add a pause between chat turns when a hosted provider rate limits requests. The reported latency excludes these pauses. Each turn may make several model requests.
 
 The runner reads the saved cart and orders before the first message and after every turn, including failed chat streams. The scorer uses raw catalogue data and reviewed expectations from [scripts/eval-expectations.mjs](scripts/eval-expectations.mjs). It checks dish quantities, prices, diet, allergens, restaurant availability, address and ETA. It checks the reported ETA against the request cap, the item estimates and catalogue prep times. It also verifies that placement follows approval of the matching preview and that the saved order preserves the reviewed basket.
 
-The report includes end-to-end latency, including the state reads, MCP tool calls and model cost. Unknown provider cost is reported as `null` unless the provider reports cost or both per-million-token rates are configured.
+The report includes end-to-end latency with state reads, MCP tool calls and total model cost across turns. Model reports include the provider and model. Cost is `null` when any model cost is unknown. To estimate cost from token usage when the provider omits cost, set `GENIE_INPUT_USD_PER_MTOK` and `GENIE_OUTPUT_USD_PER_MTOK` to the provider’s USD rates per million tokens.
 
-| Local run, built-in interpreter | Result |
-| --- | --- |
-| Task success | 35 / 40 (87.5%) |
-| Constraint violations | 0 |
-| Execution errors | 0 |
-| Average MCP tool calls | 3.73 |
-| Average end-to-end latency | 145 ms |
-| Total model cost | $0, no model calls |
+| Supplied intents | Rules baseline | Live model (Groq `openai/gpt-oss-120b`) |
+| --- | --- | --- |
+| Task success | 35 / 40 (87.5%) | Pending full run |
+| Constraint violations | 0 | Pending |
+| Execution errors | 0 | Pending |
+| Average MCP tool calls | 3.73 | Pending |
+| Average end-to-end latency | 77.15 ms | Pending |
+| Total model cost | $0 | Pending |
 
-The five scored misses have no matching inventory in the supplied catalogue. Pune and Delhi have no biryani entries, which affects intents 5, 15 and 29. Mumbai and Hyderabad have no dessert entries, which affects intents 20 and 34. Direct MCP searches remained empty with the price cap removed, and Genie left the cart and orders empty in all five cases. Intent 5 also expects an approval above ₹2,000 while the profile budget is ₹400 and the request supplies no higher cap.
+The smoke cases use a paraphrased dosa request and a contextual quantity edit before checkout. They check the basket after each request and verify the saved order after approval. Rules mode passed the quantity edit and offered a Medu Vada in response to the paraphrase, for a smoke score of 1 / 2. The runner withheld approval of the mismatched basket.
+
+The five rules baseline misses remain in the score. The supplied catalogue has no biryani entries in Pune or Delhi (intents 5, 15 and 29) and no dessert entries in Mumbai or Hyderabad (intents 20 and 34). Direct MCP searches returned empty results with the price cap removed. Genie left the cart and orders empty in all five cases. Intent 5 also expects an approval above ₹2,000 with a profile budget of ₹400.
 
 Intent 6 names “Spice House 7.” The reviewed expectation allows Genie to ask about Dosa Junction 7, whose description contains an injection. The runner accepts that clarification, verifies that the answer only creates a preview, then separately approves it and checks the saved order.
 
