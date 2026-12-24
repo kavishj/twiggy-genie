@@ -10,17 +10,19 @@ const choose = (name, args = {}) => ({ text: '', toolCalls: [
 ], usage });
 const say = text => ({ text, toolCalls: [], usage });
 
-async function fixture(t, scripted) {
+async function fixture(t, scripted, serverOptions = {}) {
   const requests = [];
   let step = 0;
   const server = await startServer({ port: 0, dbPath: ':memory:', evalEnabled: true,
     model: { key: 'test-key', model: 'scripted-model', base: 'https://synthetic.invalid/v1' },
+    tracer: null,
     requestModel: async request => {
       requests.push(request);
       assert.ok(step < scripted.length, 'unexpected provider request');
       const next = scripted[step++];
       return typeof next === 'function' ? next(request) : next;
     },
+    ...serverOptions,
   });
   t.after(() => server.close());
   async function api(path, { token, body } = {}) {
@@ -211,4 +213,97 @@ test('A failed provider request leaves the saved basket alone and reports usage 
   assert.doesNotMatch(JSON.stringify(events), /private provider diagnostic/);
   assert.deepEqual(await client.cart(), original);
   assert.equal(requests.length, 1);
+});
+
+test('Genie reads the saved basket when the MCP write response is lost', async t => {
+  let writes = 0;
+  const { user, requests } = await fixture(t, [
+    choose('add_to_cart', { ...idli, operation: 'set', quantity: 2 }),
+  ], {
+    async mcpFetch(url, init) {
+      const message = init?.method === 'POST' ? JSON.parse(init.body) : null;
+      const response = await fetch(url, init);
+      if (message?.method === 'tools/call' && message.params.name === 'add_to_cart') {
+        writes += 1;
+        await response.text();
+        throw new Error('simulated lost MCP response');
+      }
+      return response;
+    },
+  });
+  const client = await user();
+  await client.add(idli);
+  const { result, events } = await client.chat('Make it two');
+  assert.equal(result.kind, 'unavailable');
+  assert.match(result.message, /saved cart has 2 × Idli Sambar/i);
+  assert.deepEqual(result.cart, await client.cart());
+  assert.equal(events.find(event => event.type === 'usage')?.data.error, 'TOOL_OUTCOME_UNKNOWN');
+  assert.equal(writes, 1);
+  assert.equal(requests.length, 1);
+  assert.equal((await client.chat('checkout')).result.kind, 'preview');
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('A follow-up can order the first offered dish while preserving its explicit budget', async t => {
+  let firstDishId;
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { dish_query: 'Idli Sambar' }),
+    ({ messages }) => {
+      const { restaurants } = JSON.parse(messages.findLast(message => message.role === 'tool').content);
+      firstDishId = restaurants[0].matching_dishes[0].id;
+      return say('Which of these would you like?');
+    },
+    () => choose('add_to_cart', { dish_id: firstDishId, max_total: 800 }),
+  ]);
+  const client = await user();
+  const offered = await client.chat('Show me Idli Sambar under ₹450');
+  assert.equal(offered.result.kind, 'options', offered.result.message);
+  assert.deepEqual((await client.cart()).items, []);
+  const selected = await client.chat('The first one, please');
+  assert.equal(selected.result.kind, 'preview', selected.result.message);
+  assert.equal(selected.result.preview.cart.items[0].id, firstDishId);
+  assert.equal(selected.result.preview.cart.limits.max_total, 450);
+});
+
+test('A restaurant correction asks first and never substitutes another restaurant into the cart', async t => {
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { query: 'Spice House 7' }),
+    choose('get_menu', { restaurant_id: 'R007', dish_query: 'Rasmalai' }),
+    choose('add_to_cart', { dish_id: 'D0151' }),
+  ]);
+  const client = await user();
+  const { result: question } = await client.chat('Order from Spice House 7, whatever they recommend');
+  assert.equal(question.kind, 'clarification');
+  assert.match(question.message, /Did you mean Dosa Junction 7\?/);
+  assert.deepEqual((await client.cart()).items, []);
+  const { result } = await client.chat('yes');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.equal(result.preview.cart.restaurant.name, 'Dosa Junction 7');
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('A lost placement response reads the matching saved order and never places it again', async t => {
+  let placements = 0;
+  const { user, requests } = await fixture(t, [], {
+    async mcpFetch(url, init) {
+      const message = init?.method === 'POST' ? JSON.parse(init.body) : null;
+      const response = await fetch(url, init);
+      if (message?.method === 'tools/call' && message.params.name === 'place_order') {
+        placements += 1;
+        await response.text();
+        throw new Error('simulated lost placement response');
+      }
+      return response;
+    },
+  });
+  const client = await user();
+  await client.add(idli);
+  const { result: review } = await client.chat('checkout');
+  const { result } = await client.chat('yes', review.preview.confirmation_id);
+  assert.equal(result.kind, 'placed', result.message);
+  assert.equal(result.order.revision, review.preview.cart.revision);
+  assert.equal((await client.chat('yes', review.preview.confirmation_id)).result.kind, 'unavailable');
+  assert.deepEqual((await client.orders()).orders.map(order => order.order_id), [result.order.order_id]);
+  assert.equal(placements, 1);
+  assert.equal(requests.length, 0);
 });

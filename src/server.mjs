@@ -65,6 +65,7 @@ export async function startServer({
     outputRate: process.env.GENIE_OUTPUT_USD_PER_MTOK ? Number(process.env.GENIE_OUTPUT_USD_PER_MTOK) : undefined,
   },
   requestModel = providerRequest,
+  mcpFetch,
   tracer = createGenieTracer({ model: model.model }),
   clock,
 } = {}) {
@@ -198,7 +199,7 @@ export async function startServer({
     let client;
     let status = 'success';
     try {
-      client = await connectTwiggy(`${baseURL}/mcp`, req.token);
+      client = await connectTwiggy(`${baseURL}/mcp`, req.token, { fetch: mcpFetch });
       const emit = (event, data) => {
         if (event === 'usage' && data.error) status = 'error';
         sendEvent(res, event, data);
@@ -216,7 +217,8 @@ export async function startServer({
           return result;
         } catch (error) {
           span?.finish({ status: 'error' });
-          emit('tool', { id: traceId, name, status: 'error', message: error.message });
+          const message = error instanceof CommerceError ? error.message : 'Twiggy could not complete that tool call.';
+          emit('tool', { id: traceId, name, status: 'error', message });
           throw error;
         }
       };
@@ -226,9 +228,9 @@ export async function startServer({
       store.saveConversation(req.token, state);
       if (!streamed) emit('text', { text: result.message });
       emit('result', { ...result, mode });
-    } catch (error) {
+    } catch {
       status = 'error';
-      console.error('Genie chat failure', error);
+      console.error('Genie chat failure');
       sendEvent(res, 'error', { message: 'Genie could not reach Twiggy. Try again shortly.' });
     } finally {
       turn?.finish({ status });

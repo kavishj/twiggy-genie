@@ -29,6 +29,8 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
   function abandonPendingEdit() {
     delete state.question;
     delete state.cartEdit;
+    delete state.modelOptions;
+    delete state.modelOfferLimits;
     if (state.allergyQuestion) delete state.allergyQuestion.intent;
   }
 

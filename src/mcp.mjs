@@ -36,10 +36,11 @@ export async function handleMcp(req, res, commerce, store) {
   await transport.handleRequest(req, res, req.body);
 }
 
-export async function connectTwiggy(url, token) {
+export async function connectTwiggy(url, token, options) {
   const client = new Client({ name: 'Twiggy Genie', version: '1.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
+    fetch: options?.fetch,
   }));
   return {
     listTools: () => client.listTools(),
