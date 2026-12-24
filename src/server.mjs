@@ -199,18 +199,20 @@ export async function startServer({
     let client;
     let status = 'success';
     try {
-      client = await connectTwiggy(`${baseURL}/mcp`, req.token, { fetch: mcpFetch });
+      client = await connectTwiggy(`${baseURL}/mcp`, req.token, { fetch: mcpFetch, signal });
       const emit = (event, data) => {
         if (event === 'usage' && data.error) status = 'error';
         sendEvent(res, event, data);
       };
-      const call = async (name, args) => {
+      const call = async (name, args, { verify = false } = {}) => {
+        const requestSignal = verify ? AbortSignal.timeout(3000) : signal;
+        requestSignal.throwIfAborted();
         const traceId = crypto.randomUUID();
         const start = performance.now();
         const span = turn?.startSpan({ type: 'tool', name });
         emit('tool', { id: traceId, name, status: 'running' });
         try {
-          const result = await client.call(name, args, { timeout: 6000 });
+          const result = await client.call(name, args, { timeout: 6000, signal: requestSignal });
           span?.finish({ status: 'success' });
           emit('tool', { id: traceId, name, status: 'done', ms: Math.round(performance.now() - start) });
           if (name === 'add_to_cart' || name === 'view_cart') emit('cart', result);

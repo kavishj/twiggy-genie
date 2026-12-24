@@ -191,7 +191,8 @@ async function evaluate(sample) {
     failure: smokeFailures.length ? smokeFailures : failure, violations, errors,
     toolCalls: events.filter(event => event.type === 'tool' && event.data.status === 'running').length,
     latencyMs: Math.round(performance.now() - started - pacingMs),
-    modelUsageEvents: usage.filter(record => record && !record.error).length,
+    modelUsageEvents: usage.filter(record => record && !record.error
+      && [record.inputTokens, record.outputTokens].every(count => Number.isFinite(count) && count >= 0)).length,
     costUsd: errors.length || usage.some(record => !Number.isFinite(record?.cost) || record.cost < 0)
       ? null : usage.reduce((total, record) => total + record.cost, 0),
   };

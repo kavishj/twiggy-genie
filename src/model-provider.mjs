@@ -144,6 +144,7 @@ export async function requestModel({ model, messages, tools = [], signal, onText
     });
     if (!response.ok) {
       await response.body?.cancel();
+      if (response.status === 429) throw new ModelProviderError('rate_limit', 'Model provider rate limit reached.');
       throw new ModelProviderError('http_error', `Model provider returned HTTP ${response.status}.`);
     }
     const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();

@@ -67,6 +67,15 @@ test('a model label alone cannot produce a live evaluation report', async t => {
   assert.equal(response.summary.totalModelCostUsd, null);
 });
 
+test('unknown token counts cannot establish live model usage', async t => {
+  const response = await runAgainst(t, 'model', () => [
+    ['mode', modelIdentity], ['usage', { inputTokens: null, outputTokens: null, cost: null }],
+  ]);
+  assert.equal(response.code, 1);
+  assert.match(response.stdout + response.stderr, /no model usage events/i);
+  assert.equal(response.summary.modelUsageEvents, 0);
+});
+
 test('the report identifies the model and sums usage costs across turns', async t => {
   const response = await runAgainst(t, 'model', ({ text }) => [
     ['mode', modelIdentity],

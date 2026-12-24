@@ -41,7 +41,7 @@ export async function connectTwiggy(url, token, options) {
   await client.connect(new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
     fetch: options?.fetch,
-  }));
+  }), { timeout: 6000, signal: options?.signal });
   return {
     listTools: () => client.listTools(),
     async call(name, args = {}, options) {

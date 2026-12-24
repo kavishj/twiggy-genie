@@ -115,12 +115,15 @@ export function parseIntent(text) {
 
 export function explicitlyBrowsing(text) {
   const input = normalize(text);
-  if (/\b(?:just|only) (?:looking|browsing|curious)|^(?:what|which|how (?:much|long)|is there|are there|do you have)\b/.test(input)) return true;
+  if (/\b(?:maybe|perhaps|might|thinking about|considering)\b/.test(input)) return true;
+  if (/\b(?:just|only) (?:looking|browsing|curious)|^(?:what|which|how (?:much|long)|is there|are there|do you (?:have|serve|offer)|should i)\b/.test(input)) return true;
+  if (/\b(?:know|find out|check|see|tell me|wonder(?:ing)?)\s+(?:if|whether|what|which|how|about)\b|\b(?:available|on the menu)\s*[?!.]*$/.test(input)) return true;
   return /\b(?:recommend|suggest|options|browse|menu options)\b/.test(input)
     && !/\b(?:order from|add .*?(?:to (?:my |the )?cart)|get me|send (?:me |over)|ill (?:take|have))\b/.test(input);
 }
 
 export function requestsFood(text, intent) {
-  return intent.explicitOrder || Boolean(intent.dish || intent.cuisine || intent.restaurant || intent.meal || intent.diet)
-    || /\b(?:send (?:me|over)|bring me|deliver me|ill (?:take|have)|id like|i (?:want|need)|(?:can|could|may) i (?:have|get)|put .* in (?:my |the )?cart)\b/.test(normalize(text));
+  const input = normalize(text);
+  return intent.explicitOrder || Boolean(intent.dish && (intent.quantity || /\bplease\b/.test(input)))
+    || /\b(?:send (?:me|over)|bring me|deliver me|ill (?:take|have)|id like|i (?:want|need)|(?:can|could|may) i (?:have|get)|put .* in (?:my |the )?cart)\b/.test(input);
 }

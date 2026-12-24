@@ -165,7 +165,7 @@ test('sanitizes provider HTTP errors and in-stream error frames', async t => {
   });
 
   await assert.rejects(requestModel({ model, messages }), {
-    code: 'http_error', message: 'Model provider returned HTTP 429.',
+    code: 'rate_limit', message: 'Model provider rate limit reached.',
   });
   await assert.rejects(requestModel({ model: stream.model, messages }), {
     code: 'provider_error', message: 'Model provider reported an error.',
