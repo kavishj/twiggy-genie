@@ -72,12 +72,13 @@ Review the cart from `preview_order` and wait for explicit approval before calli
 ```sh
 npm test
 npm run eval -- --mode rules
-npm run eval -- --mode model
+npm run eval -- --mode model --case 1
+npm run eval -- --mode model --delay-ms 20000
 ```
 
 The eval runs all 40 dataset intents through Genie and the real MCP endpoint and reports two additional smoke cases separately. The default mode is `rules`. The runner starts an isolated in-memory server by default and uses `GENIE_API_KEY` only in model mode. Set `EVAL_BASE_URL` to use a running test instance in the requested mode, and set `EVAL_TOKEN_KEY` when the instance requires it. The runner checks the mode on every chat turn and requires successful model usage telemetry for a live report.
 
-Use `--case 1` or `--case smoke-quantity` for a partial run. Repeat `--case` to select several cases. Use `--delay-ms 7000` or `EVAL_DELAY_MS` to add a pause between chat turns when a hosted provider rate limits requests. The reported latency excludes these pauses. Each turn may make several model requests.
+The single-case command is a quick model diagnostic. Repeat `--case` to select several cases, such as `--case smoke-paraphrase --case smoke-quantity`. For the full Groq run, start with a 20-second pause between chat turns and adjust `--delay-ms` or `EVAL_DELAY_MS` for your account quota. Each turn may make several model requests. The reported latency excludes these pauses.
 
 The runner reads the saved cart and orders before the first message and after every turn, including failed chat streams. The scorer uses raw catalogue data and reviewed expectations from [scripts/eval-expectations.mjs](scripts/eval-expectations.mjs). It checks dish quantities, prices, diet, allergens, restaurant availability, address and ETA. It checks the reported ETA against the request cap, the item estimates and catalogue prep times. It also verifies that placement follows approval of the matching preview and that the saved order preserves the reviewed basket.
 
@@ -91,6 +92,8 @@ The report includes end-to-end latency with state reads, MCP tool calls and tota
 | Average MCP tool calls | 3.73 | Pending |
 | Average end-to-end latency | 77.15 ms | Pending |
 | Total model cost | $0 | Pending |
+
+On commit `9342e40`, the Groq `openai/gpt-oss-120b` diagnostic passed intent 1 with six MCP calls, 1,741 ms end-to-end latency and an estimated cost of $0.00100150. The paced run on that commit was stopped after 26 of 40 intents. It recorded 7 passes, 6 task misses and 13 provider-unavailable events. The HTTP status was unavailable for those events. The run stopped before an aggregate score or model smoke results. A full model evaluation on the current code is pending.
 
 The smoke cases use a paraphrased dosa request and a contextual quantity edit before checkout. They check the basket after each request and verify the saved order after approval. Rules mode passed the quantity edit and offered a Medu Vada in response to the paraphrase, for a smoke score of 1 / 2. The runner withheld approval of the mismatched basket.
 
