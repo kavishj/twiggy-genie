@@ -5,7 +5,9 @@ import { z } from 'zod';
 import { CommerceError, createCommerce } from './commerce.mjs';
 import { cities, diets, profileSchema, toolContracts } from './contracts.mjs';
 import { runGenie } from './genie.mjs';
+import { createGenieTracer } from './genie-tracing.mjs';
 import { connectTwiggy, handleMcp } from './mcp.mjs';
+import { requestModel as providerRequest } from './model-provider.mjs';
 import { openStore } from './store.mjs';
 
 const credentials = z.object({ email: z.email().max(254), password: z.string().min(10).max(128) });
@@ -62,12 +64,19 @@ export async function startServer({
     inputRate: process.env.GENIE_INPUT_USD_PER_MTOK ? Number(process.env.GENIE_INPUT_USD_PER_MTOK) : undefined,
     outputRate: process.env.GENIE_OUTPUT_USD_PER_MTOK ? Number(process.env.GENIE_OUTPUT_USD_PER_MTOK) : undefined,
   },
+  requestModel = providerRequest,
+  tracer = createGenieTracer({ model: model.model }),
   clock,
 } = {}) {
   const store = openStore(dbPath);
   const commerce = createCommerce(store, clock);
   const app = express();
   const busy = new Set();
+  const mode = model.key ? 'model' : 'rules';
+  let provider;
+  if (mode === 'model') {
+    try { provider = new URL(model.base).hostname; } catch { provider = 'openai-compatible'; }
+  }
   let baseURL;
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
@@ -180,37 +189,51 @@ export async function startServer({
     busy.add(id);
     openEvents(res);
     const state = store.conversation(req.token) ?? {};
+    const metadata = mode === 'model' ? { mode, provider, model: model.model } : { mode };
+    sendEvent(res, 'mode', metadata);
+    const turn = tracer?.startTurn({ mode });
+    const disconnected = new AbortController();
+    res.on('close', () => disconnected.abort());
+    const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(35_000)]);
     let client;
+    let status = 'success';
     try {
       client = await connectTwiggy(`${baseURL}/mcp`, req.token);
-      const emit = (event, data) => sendEvent(res, event, data);
+      const emit = (event, data) => {
+        if (event === 'usage' && data.error) status = 'error';
+        sendEvent(res, event, data);
+      };
       const call = async (name, args) => {
         const traceId = crypto.randomUUID();
         const start = performance.now();
+        const span = turn?.startSpan({ type: 'tool', name });
         emit('tool', { id: traceId, name, status: 'running' });
         try {
-          const result = await client.call(name, args);
+          const result = await client.call(name, args, { timeout: 6000 });
+          span?.finish({ status: 'success' });
           emit('tool', { id: traceId, name, status: 'done', ms: Math.round(performance.now() - start) });
           if (name === 'add_to_cart' || name === 'view_cart') emit('cart', result);
           return result;
         } catch (error) {
+          span?.finish({ status: 'error' });
           emit('tool', { id: traceId, name, status: 'error', message: error.message });
           throw error;
         }
       };
-      const result = await runGenie({ text, confirmationId, user: req.user, state, call, emit, model });
+      const { streamed, ...result } = await runGenie({
+        text, confirmationId, user: req.user, state, call, emit, model, requestModel, turn, signal,
+      });
       store.saveConversation(req.token, state);
-      for (const chunk of result.message.match(/.{1,48}(?:\s|$)|\S+\s*/gs) ?? [result.message]) {
-        emit('text', { text: chunk });
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      emit('result', result);
+      if (!streamed) emit('text', { text: result.message });
+      emit('result', { ...result, mode });
     } catch (error) {
+      status = 'error';
       console.error('Genie chat failure', error);
       sendEvent(res, 'error', { message: 'Genie could not reach Twiggy. Try again shortly.' });
     } finally {
-      busy.delete(id);
+      turn?.finish({ status });
       await client?.close().catch(console.error);
+      busy.delete(id);
       res.end();
     }
   });

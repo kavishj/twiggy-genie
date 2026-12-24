@@ -1,9 +1,10 @@
-import { CommerceError, highValue } from './commerce.mjs';
+import { CommerceError } from './commerce.mjs';
 import { maxCartQuantity } from './contracts.mjs';
-import { affirmative, interpretWithModel, negative, parseIntent } from './intent.mjs';
-import { parseAllergenList } from './allergy-intent.mjs';
+import { affirmative, negative, parseIntent } from './intent.mjs';
+import { parseAllergenList, readIngredientExclusions } from './allergy-intent.mjs';
 import { cartChangedQuestion, resolveCartEdit } from './cart-edit.mjs';
 import { additionsWithin, combineLimits, effectiveLimits, limitsFromIntent, mergeIntentLimits } from './cart-restrictions.mjs';
+import { runModelGenie } from './model-genie.mjs';
 
 const rupees = value => `₹${value.toLocaleString('en-IN')}`;
 const cartLine = cart => cart.items.map(item => `${item.quantity} × ${item.name}`).join(', ');
@@ -12,7 +13,7 @@ const tokenKey = value => value.toLowerCase().replace(/ \(.+\)$/, '');
 const blank = value => Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
 const union = (a, b) => [...new Set([...a ?? [], ...b])];
 
-export async function runGenie({ text, confirmationId, user, state, call, emit, model }) {
+export async function runGenie({ text, confirmationId, user, state, call, emit, model, requestModel, turn, signal }) {
   const reply = (kind, message, data = {}) => ({ kind, message, ...data });
   const stalePreview = () => reply('unavailable', 'That preview is no longer valid. Say “checkout” to review the current cart.');
   const allergyLimits = () => ({ exclude_allergens: state.allergens ?? [] });
@@ -31,9 +32,12 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     if (state.allergyQuestion) delete state.allergyQuestion.intent;
   }
 
-  async function preview(excluded = state.allergens ?? []) {
+  async function preview(excluded = state.allergens ?? [], expectedRevision) {
     const result = await call('preview_order', { exclude_allergens: excluded });
     const { cart, requires_additional_confirmation: extra } = result;
+    if (expectedRevision !== undefined && cart.revision !== expectedRevision) {
+      throw new CommerceError('CART_CHANGED', cartChangedQuestion);
+    }
     state.preview = result;
     const summary = `${cartLine(cart)} from ${cart.restaurant.name}. Total ${rupees(cart.total)}. Estimated delivery in ${cart.eta_minutes} min to ${cart.address}.`;
     return extra
@@ -62,7 +66,18 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
           { preview: refreshed });
       }
       delete state.preview;
-      const order = await call('place_order', { confirmation_id: previous.confirmation_id });
+      let order;
+      try {
+        order = await call('place_order', { confirmation_id: previous.confirmation_id });
+      } catch (error) {
+        if (error instanceof CommerceError && error.code !== 'INTERNAL_ERROR') throw error;
+        const tracked = await call('track_order').catch(() => null);
+        const cart = await call('view_cart').catch(() => undefined);
+        if (tracked?.revision !== previous.cart.revision) {
+          return reply('unavailable', 'I couldn’t verify whether the order was placed. Check your order history before trying again.', { cart });
+        }
+        order = tracked;
+      }
       const cart = await call('view_cart').catch(() => undefined);
       return reply('placed', `Order placed with ${order.restaurant.name}. Estimated delivery in ${order.eta_minutes} min.`, { order, cart });
     }
@@ -74,6 +89,9 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     }
 
     let intent = parseIntent(text);
+    if (model?.key && !intent.allergy && intent.action !== 'decline') {
+      intent.allergy = readIngredientExclusions(text);
+    }
     const declined = intent.action === 'decline';
     if (declined) {
       abandonPendingEdit();
@@ -114,6 +132,9 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     delete state.question;
     const hasExplicitExclusion = !intent.allergy && intent.excluded.length > 0;
     intent.excluded = union(intent.excluded, state.allergens ?? []);
+    if (model?.key) {
+      return await runModelGenie({ text, intent, user, state, pendingEdit, call, emit, model, requestModel, turn, signal, preview });
+    }
     if (intent.action === 'track') {
       const order = await call('track_order', blank({ order_id: intent.orderId }));
       return reply('tracking', `Your order from ${order.restaurant.name} is ${orderStatus(order.status)}.`, { order });
@@ -172,17 +193,6 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     const specific = () => Boolean(intent.dish || intent.cuisine || intent.restaurant || intent.meal
       || intent.minSpice || intent.maxSpice || intent.diet || intent.budget || intent.eta
       || hasExplicitExclusion);
-    if (!specific() && model?.key) {
-      try {
-        const interpretation = await interpretWithModel(text, model);
-        emit('usage', interpretation.usage);
-        const { browse, ...fields } = interpretation.fields;
-        intent = { ...intent, ...blank(Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value ?? undefined]))),
-          action: browse ? 'browse' : intent.action };
-      } catch {
-        emit('usage', { cost: null, error: 'MODEL_UNAVAILABLE' });
-      }
-    }
     if (!specific()) {
       state.question = intent;
       return reply('clarification', 'What sounds good today—a particular dish or a cuisine?');

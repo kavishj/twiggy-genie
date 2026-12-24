@@ -43,8 +43,8 @@ export async function connectTwiggy(url, token) {
   }));
   return {
     listTools: () => client.listTools(),
-    async call(name, args = {}) {
-      const result = await client.callTool({ name, arguments: args });
+    async call(name, args = {}, options) {
+      const result = await client.callTool({ name, arguments: args }, undefined, options);
       if (result.isError) {
         const raw = result.content.find(content => content.type === 'text')?.text;
         let info;

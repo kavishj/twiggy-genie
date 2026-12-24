@@ -1,4 +1,3 @@
-import { z } from 'zod';
 import { allergenPatterns } from './contracts.mjs';
 import { cuisines, dishNames, restaurantNames } from './commerce.mjs';
 import { readAllergyIntent } from './allergy-intent.mjs';
@@ -54,7 +53,7 @@ export const portionAnswer = text => {
   const match = normalize(text.trim()).match(quantityReply);
   return match ? number(match[1]) : undefined;
 };
-const negatedMutation = /\b(?:do not|dont|never|no need to|not|shouldnt|mustnt)(?:\s+(?:want(?: you)? to|please|actually|ever|yet|go ahead and))*\s+(?:cancel|clear|empty|remove|drop|swap|replace|change|adjust|set|make|increase|decrease|reduce|double|halve|add|order|place|confirm|check\s*out|get me|go ahead)\b/;
+const negatedMutation = /\b(?:do not|dont|never|no need to|not|shouldnt|mustnt)(?:\s+(?:want(?: you)? to|please|actually|ever|yet|go ahead and))*\s+(?:cancel|clear|empty|remove|drop|swap|replace|change|adjust|set|make|increase|decrease|reduce|double|halve|add|order|place|confirm|check\s*out|get me|go ahead|send|bring|deliver|put)\b/;
 const quantityCommand = /\b(?:make (?:it|that)|set (?:it |that )?to|quantity (?:of|to)|(?:change|adjust) (?:the )?quantity)\b/;
 
 export function parseIntent(text) {
@@ -114,34 +113,14 @@ export function parseIntent(text) {
   };
 }
 
-const modelFields = z.object({
-  dish: z.string().trim().min(1).max(80).nullable(),
-  cuisine: z.enum(cuisines).nullable(),
-  restaurant: z.string().trim().min(1).max(80).nullable(),
-  meal: z.enum(['breakfast', 'lunch', 'dinner', 'snack', 'dessert']).nullable(),
-  browse: z.boolean(),
-});
+export function explicitlyBrowsing(text) {
+  const input = normalize(text);
+  if (/\b(?:just|only) (?:looking|browsing|curious)|^(?:what|which|how (?:much|long)|is there|are there|do you have)\b/.test(input)) return true;
+  return /\b(?:recommend|suggest|options|browse|menu options)\b/.test(input)
+    && !/\b(?:order from|add .*?(?:to (?:my |the )?cart)|get me|send (?:me |over)|ill (?:take|have))\b/.test(input);
+}
 
-export async function interpretWithModel(text, config) {
-  if (!config.key) return null;
-  const response = await fetch(`${config.base.replace(/\/$/, '')}/chat/completions`, {
-    method: 'POST', signal: AbortSignal.timeout(8000),
-    headers: { Authorization: `Bearer ${config.key}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      model: config.model, response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: `Extract explicitly requested food terms. Return JSON with dish, cuisine, restaurant, meal (null for omitted fields) and browse (boolean). Allowed cuisines: ${cuisines.join(', ')}. Allowed meals: breakfast, lunch, dinner, snack, dessert. Do not choose a dish, approve, execute, or infer allergies. Return null for vague requests.` },
-        { role: 'user', content: text },
-      ],
-    }),
-  });
-  if (!response.ok) throw new Error(`Model returned HTTP ${response.status}`);
-  const data = await response.json();
-  const fields = modelFields.parse(JSON.parse(data.choices[0].message.content));
-  const inputTokens = data.usage?.prompt_tokens;
-  const outputTokens = data.usage?.completion_tokens;
-  const cost = data.usage?.cost ?? (
-    [inputTokens, outputTokens, config.inputRate, config.outputRate].every(Number.isFinite)
-      ? (inputTokens * config.inputRate + outputTokens * config.outputRate) / 1_000_000 : null);
-  return { fields, usage: { inputTokens, outputTokens, cost } };
+export function requestsFood(text, intent) {
+  return intent.explicitOrder || Boolean(intent.dish || intent.cuisine || intent.restaurant || intent.meal || intent.diet)
+    || /\b(?:send (?:me|over)|bring me|deliver me|ill (?:take|have)|id like|i (?:want|need)|(?:can|could|may) i (?:have|get)|put .* in (?:my |the )?cart)\b/.test(normalize(text));
 }

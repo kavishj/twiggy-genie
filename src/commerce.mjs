@@ -46,11 +46,11 @@ function travelMinutes(restaurant, address) {
 function projectDish(dish, restaurant, profile) {
   return { ...dish, eta_minutes: dish.prep_minutes + travelMinutes(restaurant, profile) };
 }
-function emptyCart() {
-  return { revision: randomUUID(), items: [], limits: { exclude_allergens: [] } };
+function emptyCart(revision = randomUUID()) {
+  return { revision, items: [], limits: { exclude_allergens: [] } };
 }
 export function createCommerce(store, { now = Date.now, stageMs = 15_000, confirmationMs = 300_000 } = {}) {
-  const state = user => store.cart(user.id) ?? emptyCart();
+  const state = user => store.cart(user.id) ?? emptyCart('initial');
   function view(user, cart = state(user)) {
     const restaurant = cart.items.length ? restaurants.get(dishes.get(cart.items[0].id).restaurant_id) : null;
     const items = cart.items.map(({ id, quantity }) => {

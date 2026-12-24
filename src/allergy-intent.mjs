@@ -41,3 +41,14 @@ export function readAllergyIntent(input) {
 
   return parseAllergenList(names.filter(name => !unspecified.test(name.trim())).join(', '));
 }
+
+export function readIngredientExclusions(text) {
+  const input = text.toLowerCase().replace(/[’']/g, '');
+  const terms = [];
+  for (const match of input.matchAll(/\b(?:without|avoid|cannot eat|cant eat|cannot have|cant have|hold the|no)\s+([^.!?;]+)/g)) {
+    const phrase = match[1].replace(/^(?:any|the)\s+/, '');
+    if (/^(?:thanks|need|more|less|one|problem|ordering|placing|changing|adding|ordering|waiting|spice\b)/.test(phrase)) continue;
+    terms.push(phrase.replace(/\s+(?:under|within|in)\s+\d.*$/, ''));
+  }
+  if (terms.length) return parseAllergenList(terms.join(', '));
+}
