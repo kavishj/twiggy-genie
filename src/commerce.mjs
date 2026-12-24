@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { allergenPatterns, canonicalAllergens, normalizeProfile } from './contracts.mjs';
+import { allergenPatterns, canonicalAllergens, maxCartQuantity, normalizeProfile } from './contracts.mjs';
+import { cartViolation, combineLimits, dishViolation, effectiveLimits, tighterCap, unverifiableAllergen } from './cart-restrictions.mjs';
+
+export { dietAllows } from './cart-restrictions.mjs';
 
 export class CommerceError extends Error {
   constructor(code, message, status = 400) {
@@ -24,14 +27,10 @@ const dishes = new Map(catalogue('dishes').map(dish => [dish.id, {
 }]));
 const menus = Map.groupBy(dishes.values(), dish => dish.restaurant_id);
 
-const discipline = ['nonveg', 'eggetarian', 'veg', 'jain'];
 const stages = ['PLACED', 'ACCEPTED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED'];
 export const highValue = 2000;
 const radians = degrees => degrees * Math.PI / 180;
 const textKey = value => value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-const without = value => value === undefined ? Infinity : value;
-const tightest = (a, b) => Number.isFinite(Math.min(without(a), without(b)))
-  ? Math.min(without(a), without(b)) : undefined;
 
 function matches(value, query) {
   return !query || textKey(query).split(' ').every(word => textKey(value).split(' ').includes(word));
@@ -47,38 +46,9 @@ function travelMinutes(restaurant, address) {
 function projectDish(dish, restaurant, profile) {
   return { ...dish, eta_minutes: dish.prep_minutes + travelMinutes(restaurant, profile) };
 }
-function combineLimits(saved, input) {
-  const diet = [saved.diet, input.diet, input.veg_only ? 'veg' : undefined]
-    .filter(Boolean).sort((a, b) => discipline.indexOf(b) - discipline.indexOf(a))[0];
-  return {
-    diet,
-    exclude_allergens: canonicalAllergens([
-      ...saved.exclude_allergens, ...input.exclude_allergens ?? [], ...input.allergens ?? [],
-    ]),
-    max_total: tightest(saved.max_total, input.max_total),
-    max_eta_minutes: tightest(saved.max_eta_minutes, input.max_eta_minutes),
-  };
-}
 function emptyCart() {
   return { revision: randomUUID(), items: [], limits: { exclude_allergens: [] } };
 }
-export function dietAllows(dish, diet) {
-  if (diet === 'jain') return dish.veg_type === 'veg' && dish.jain_friendly;
-  if (diet === 'veg') return dish.veg_type === 'veg';
-  if (diet === 'eggetarian') return dish.veg_type !== 'nonveg';
-  return true;
-}
-function dietSafe(dish, profile, limits) {
-  return dietAllows(dish, profile.diet) && dietAllows(dish, limits.diet);
-}
-function matchingAllergen(dish, profile, limits) {
-  return dish.allergens.find(allergen => profile.allergens.includes(allergen)
-    || limits.exclude_allergens.includes(allergen));
-}
-function unverifiableAllergen(profile, limits) {
-  return [...profile.allergens, ...limits.exclude_allergens].find(allergen => !Object.hasOwn(allergenPatterns, allergen));
-}
-
 export function createCommerce(store, { now = Date.now, stageMs = 15_000, confirmationMs = 300_000 } = {}) {
   const state = user => store.cart(user.id) ?? emptyCart();
   function view(user, cart = state(user)) {
@@ -98,29 +68,20 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
     requireThat(cart.restaurant.is_open, 'RESTAURANT_CLOSED', 'This restaurant is closed.', 409);
     requireThat(cart.restaurant.city === user.profile.city, 'OUTSIDE_DELIVERY_CITY',
       'This restaurant cannot deliver to your city.');
-    const unknown = unverifiableAllergen(user.profile, cart.limits);
-    requireThat(!unknown, 'ALLERGEN_UNVERIFIED', `Twiggy cannot verify ${unknown} in this catalogue.`);
-    for (const dish of cart.items) {
-      const allergen = matchingAllergen(dish, user.profile, cart.limits);
-      requireThat(!allergen, 'ALLERGEN_BLOCKED', `${dish.name} contains ${allergen}.`);
-      requireThat(dietSafe(dish, user.profile, cart.limits), 'DIET_BLOCKED',
-        `${dish.name} does not match your diet.`);
-    }
-    const budget = cart.limits.max_total ?? user.profile.budget;
-    requireThat(cart.total <= budget, 'BUDGET_EXCEEDED', `The cart totals ₹${cart.total}, above your ₹${budget} limit.`);
-    requireThat(cart.eta_minutes <= without(cart.limits.max_eta_minutes),
-      'ETA_EXCEEDED', 'The delivery estimate exceeds your time limit.');
+    const limits = effectiveLimits(user.profile, cart.limits);
+    const violation = cartViolation(cart.items, cart.total, cart.eta_minutes, limits);
+    if (violation) throw new CommerceError(violation.code, violation.message);
   }
   function filteredMenu(user, restaurant, input) {
-    const limits = combineLimits({ exclude_allergens: [] }, input);
-    if (unverifiableAllergen(user.profile, limits)) return [];
-    const cap = tightest(input.max_price, input.max_total);
+    const limits = effectiveLimits(user.profile, combineLimits({}, input));
+    if (unverifiableAllergen(limits)) return [];
+    const cap = tighterCap(input.max_price, input.max_total) ?? Infinity;
     return menus.get(restaurant.id)
-      .filter(dish => dietSafe(dish, user.profile, limits) && !matchingAllergen(dish, user.profile, limits)
-        && dish.price <= without(cap) && matches(dish.name, input.dish_query ?? input.query)
+      .filter(dish => !dishViolation(dish, limits)
+        && dish.price <= cap && matches(dish.name, input.dish_query ?? input.query)
         && dish.spice_level >= (input.min_spice_level ?? 0) && dish.spice_level <= (input.max_spice_level ?? 5))
       .map(dish => projectDish(dish, restaurant, user.profile))
-      .filter(dish => dish.eta_minutes <= without(input.max_eta_minutes))
+      .filter(dish => dish.eta_minutes <= (limits.max_eta_minutes ?? Infinity))
       .sort((a, b) => b.rating - a.rating || a.price - b.price || a.eta_minutes - b.eta_minutes);
   }
   function search(user, input) {
@@ -148,6 +109,8 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
   function edit(user, input) {
     return store.transaction(() => {
       const old = state(user);
+      requireThat(input.expected_revision === undefined || input.expected_revision === old.revision,
+        'CART_CHANGED', 'Review the current cart before editing it.', 409);
       const next = input.operation === 'clear' ? emptyCart() : {
         revision: randomUUID(), items: [...old.items], limits: combineLimits(old.limits, input),
       };
@@ -162,9 +125,10 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
           next.items = next.items.filter(item => item.id !== replaced.id);
         }
         const requested = input.quantity ?? replaced?.quantity ?? 1;
-        const quantity = input.operation === 'add' ? (existing?.quantity ?? 0) + requested : requested;
-        requireThat(quantity <= 50 && (requested > 0 || input.operation === 'set'),
-          'INVALID_QUANTITY', 'Choose a quantity from 1 to 50, or set it to zero to remove an item.');
+        const addsToExisting = input.operation === 'add' || (input.operation === 'replace' && replaced.id !== id);
+        const quantity = requested + (addsToExisting ? existing?.quantity ?? 0 : 0);
+        requireThat(quantity <= maxCartQuantity && (requested > 0 || input.operation === 'set'),
+          'INVALID_QUANTITY', `Choose a quantity from 1 to ${maxCartQuantity}, or set it to zero to remove an item.`);
         next.items = next.items.filter(item => item.id !== id);
         if (quantity) next.items.push({ id, quantity });
         requireThat(new Set(next.items.map(item => dishes.get(item.id).restaurant_id)).size <= 1,
@@ -178,10 +142,10 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
       return snapshot;
     });
   }
-  function checkedCart(user) {
+  function checkedCart(user, input) {
     const cart = view(user);
     requireThat(cart.items.length, 'EMPTY_CART', 'Your cart is empty.');
-    validate(user, cart);
+    validate(user, input ? { ...cart, limits: combineLimits(cart.limits, input) } : cart);
     return cart;
   }
   function checkedConfirmation(user, id, cart) {
@@ -192,7 +156,7 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
   }
   function preview(user, input) {
     return store.transaction(() => {
-      const cart = checkedCart(user);
+      const cart = checkedCart(user, input);
       const expensive = cart.total > highValue;
       let acknowledged = false;
       if (input.acknowledge_confirmation_id) {

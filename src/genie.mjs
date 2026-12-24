@@ -1,26 +1,40 @@
 import { CommerceError, highValue } from './commerce.mjs';
+import { maxCartQuantity } from './contracts.mjs';
 import { affirmative, interpretWithModel, negative, parseIntent } from './intent.mjs';
+import { parseAllergenList } from './allergy-intent.mjs';
+import { cartChangedQuestion, resolveCartEdit } from './cart-edit.mjs';
+import { additionsWithin, combineLimits, effectiveLimits, limitsFromIntent, mergeIntentLimits } from './cart-restrictions.mjs';
 
 const rupees = value => `₹${value.toLocaleString('en-IN')}`;
 const cartLine = cart => cart.items.map(item => `${item.quantity} × ${item.name}`).join(', ');
 const orderStatus = status => status.toLowerCase().replaceAll('_', ' ');
-const itemMatches = (item, term) => item.name.toLowerCase().includes(term.toLowerCase());
 const tokenKey = value => value.toLowerCase().replace(/ \(.+\)$/, '');
 const blank = value => Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
-const limits = (intent, previous = {}) => blank({
-  diet: intent.diet,
-  exclude_allergens: [...new Set([...previous.exclude_allergens ?? [], ...intent.excluded])],
-  max_eta_minutes: intent.eta,
-  max_total: intent.budget,
-});
+const union = (a, b) => [...new Set([...a ?? [], ...b])];
 
-export async function runGenie({ text, user, state, call, emit, model }) {
+export async function runGenie({ text, confirmationId, user, state, call, emit, model }) {
   const reply = (kind, message, data = {}) => ({ kind, message, ...data });
+  const stalePreview = () => reply('unavailable', 'That preview is no longer valid. Say “checkout” to review the current cart.');
+  const allergyLimits = () => ({ exclude_allergens: state.allergens ?? [] });
+  function selectionFilters(restrictions, retainedItems, quantity) {
+    const effective = effectiveLimits(user.profile, restrictions);
+    const { violation, maxPrice } = additionsWithin(effective, retainedItems, quantity);
+    if (violation) throw new CommerceError(violation.code, violation.message);
+    if (maxPrice < 1) {
+      throw new CommerceError('BUDGET_EXCEEDED', `There isn’t enough room in the ₹${effective.max_total} budget for that request.`);
+    }
+    return { ...effective, max_price: maxPrice };
+  }
+  function abandonPendingEdit() {
+    delete state.question;
+    delete state.cartEdit;
+    if (state.allergyQuestion) delete state.allergyQuestion.intent;
+  }
 
-  async function preview() {
-    const result = await call('preview_order');
-    state.preview = result;
+  async function preview(excluded = state.allergens ?? []) {
+    const result = await call('preview_order', { exclude_allergens: excluded });
     const { cart, requires_additional_confirmation: extra } = result;
+    state.preview = result;
     const summary = `${cartLine(cart)} from ${cart.restaurant.name}. Total ${rupees(cart.total)}. Estimated delivery in ${cart.eta_minutes} min to ${cart.address}.`;
     return extra
       ? reply('high_value', `${summary} This is above ₹2,000. Do you approve the higher total?`, { preview: result })
@@ -28,14 +42,20 @@ export async function runGenie({ text, user, state, call, emit, model }) {
   }
 
   try {
+    if ((affirmative(text) || negative(text)) && confirmationId !== undefined
+      && confirmationId !== (state.preview?.confirmation_id ?? null)) {
+      return stalePreview();
+    }
     const suggested = state.restaurantSuggestion;
     delete state.restaurantSuggestion;
     if (suggested && affirmative(text) && !state.preview) text = `order from ${suggested}`;
     if (affirmative(text)) {
       const previous = state.preview;
-      if (!previous) return reply('clarification', 'What would you like to order?');
+      if (!previous) return stalePreview();
       if (previous.requires_additional_confirmation) {
-        const refreshed = await call('preview_order', { acknowledge_confirmation_id: previous.confirmation_id });
+        const refreshed = await call('preview_order', {
+          ...allergyLimits(), acknowledge_confirmation_id: previous.confirmation_id,
+        });
         state.preview = refreshed;
         return reply('preview',
           `You approved the higher total of ${rupees(refreshed.cart.total)} for ${cartLine(refreshed.cart)}. Place this order?`,
@@ -48,18 +68,52 @@ export async function runGenie({ text, user, state, call, emit, model }) {
     }
     delete state.preview;
     if (negative(text)) {
-      delete state.question;
+      abandonPendingEdit();
       return suggested ? reply('clarification', 'Which restaurant did you have in mind?')
         : reply('declined', 'Your order is on hold. Your items are still in the cart.');
     }
 
     let intent = parseIntent(text);
+    const declined = intent.action === 'decline';
+    if (declined) {
+      abandonPendingEdit();
+      if (!intent.allergy) return reply('declined', 'Okay, I’ll leave your cart and orders as they are.');
+    }
+    const pending = state.allergyQuestion;
+    if (pending || intent.allergy) {
+      const list = intent.allergy ?? parseAllergenList(text);
+      const correction = /^\s*(?:actually\b|correction\b)/i.test(text) && intent.allergy;
+      const unknown = union(correction ? [] : pending?.unknown, intent.allergy ? list.unknown : []);
+      state.allergens = union(state.allergens, list.excluded);
+      if (unknown.length || !list.excluded.length || list.unknown.length) {
+        state.allergyQuestion = {
+          // A bare answer fills in the allergen without replacing the original request.
+          intent: pending ? pending.intent : intent,
+          text: pending?.text ?? text,
+          unknown,
+        };
+        if (unknown.length) {
+          return reply('clarification', 'The catalogue can’t verify one or more of those allergens. Can you clarify the allergy before I continue?');
+        }
+        return reply('clarification', 'Which allergens should I exclude?');
+      }
+      delete state.allergyQuestion;
+      if (pending) {
+        if (!pending.intent) return reply('clarification', 'What would you like to order?');
+        intent = pending.intent;
+        text = pending.text;
+      }
+    }
+    if (declined || intent.action === 'decline') return reply('declined', 'Okay, I’ll leave your cart and orders as they are.');
+    const pendingEdit = state.cartEdit;
+    delete state.cartEdit;
     if (state.question && intent.action === 'order') {
       const previous = state.question;
-      intent = { ...previous, ...blank(intent),
-        excluded: [...new Set([...previous.excluded, ...intent.excluded])] };
+      intent = { ...previous, ...blank(intent), ...mergeIntentLimits(previous, intent) };
     }
     delete state.question;
+    const hasExplicitExclusion = !intent.allergy && intent.excluded.length > 0;
+    intent.excluded = union(intent.excluded, state.allergens ?? []);
     if (intent.action === 'track') {
       const order = await call('track_order', blank({ order_id: intent.orderId }));
       return reply('tracking', `Your order from ${order.restaurant.name} is ${orderStatus(order.status)}.`, { order });
@@ -78,40 +132,46 @@ export async function runGenie({ text, user, state, call, emit, model }) {
       return reply('cart', cart.items.length ? `${cartLine(cart)}. Total ${rupees(cart.total)}.` : 'Your cart is empty.', { cart });
     }
     if (/\b(?:check\s*out|preview (?:my |the )?order|place (?:my |the )?order)\b/i.test(text) && cart.items.length) {
-      return preview();
+      return await preview(intent.excluded);
     }
-    if (['quantity', 'remove', 'replace'].includes(intent.action)) {
-      const label = intent.action === 'replace' ? intent.replace : intent.dish;
-      const targets = label ? cart.items.filter(item => itemMatches(item, label)) : cart.items;
-      if (targets.length !== 1) {
-        return reply('clarification', cart.items.length ? 'Which item in your cart should I change?' : 'Which dish would you like to order?');
+    const resolvedEdit = resolveCartEdit(cart, intent, text, pendingEdit);
+    if (resolvedEdit) {
+      if (resolvedEdit.question) {
+        state.cartEdit = resolvedEdit.pending;
+        return reply('clarification', resolvedEdit.question);
       }
-      const target = targets[0];
-      const restrictions = limits(intent, cart.limits);
-      if (intent.action === 'remove' || intent.action === 'quantity') {
-        if (intent.action === 'quantity' && !intent.quantity) return reply('clarification', 'How many portions would you like?');
+      const { target, intent: edit } = resolvedEdit;
+      const restrictions = combineLimits(cart.limits, limitsFromIntent(edit));
+      if (edit.action === 'remove' || edit.action === 'quantity') {
         const changed = await call('add_to_cart', {
           ...restrictions, dish_id: target.id, operation: 'set',
-          quantity: intent.action === 'remove' ? 0 : intent.quantity,
+          quantity: edit.action === 'remove' ? 0 : edit.quantity,
+          expected_revision: cart.revision,
         });
-        return changed.items.length ? preview() : reply('cart', 'Your cart is empty.', { cart: changed });
+        return changed.items.length ? await preview() : reply('cart', 'Your cart is empty.', { cart: changed });
       }
-      if (intent.maxSpice && target.spice_level === 0) {
+      if (edit.maxSpice && target.spice_level === 0) {
         return reply('unavailable', 'This dish already has the lowest spice level. Would you like to swap it for something else?');
       }
+      const retained = cart.items.filter(item => item.id !== target.id);
+      const filters = selectionFilters(restrictions, retained, target.quantity);
       const available = await call('get_menu', blank({
-        ...restrictions, restaurant_id: target.restaurant_id, dish_query: intent.dish,
-        max_spice_level: intent.maxSpice ? Math.min(intent.maxSpice, target.spice_level - 1) : undefined,
-        max_price: Math.max(1, Math.floor(((cart.limits.max_total ?? user.profile.budget) - cart.total + target.line_total) / target.quantity)),
+        ...filters, restaurant_id: target.restaurant_id, dish_query: edit.dish,
+        min_spice_level: edit.minSpice,
+        max_spice_level: edit.maxSpice ? Math.min(edit.maxSpice, target.spice_level - 1) : undefined,
       }));
       const replacement = available.dishes.find(item => item.id !== target.id);
       if (!replacement) return reply('unavailable', 'I couldn’t find a matching swap at this restaurant. What else would you like to try?');
-      await call('add_to_cart', { ...restrictions, dish_id: replacement.id, replace_dish_id: target.id, operation: 'replace' });
-      return preview();
+      await call('add_to_cart', {
+        ...restrictions, dish_id: replacement.id, replace_dish_id: target.id, operation: 'replace',
+        expected_revision: cart.revision,
+      });
+      return await preview();
     }
 
     const specific = () => Boolean(intent.dish || intent.cuisine || intent.restaurant || intent.meal
-      || intent.minSpice || intent.maxSpice || intent.diet || intent.excluded.length || intent.budget || intent.eta);
+      || intent.minSpice || intent.maxSpice || intent.diet || intent.budget || intent.eta
+      || hasExplicitExclusion);
     if (!specific() && model?.key) {
       try {
         const interpretation = await interpretWithModel(text, model);
@@ -129,19 +189,22 @@ export async function runGenie({ text, user, state, call, emit, model }) {
     }
 
     const quantity = intent.quantity ?? 1;
-    const availableBudget = (intent.budget ?? cart.limits.max_total ?? user.profile.budget) - cart.total;
-    const pricePerDish = Math.floor(availableBudget / quantity);
-    const fixedBulk = !intent.budget && !cart.items.length && intent.dish && quantity >= 5;
-    const restrictions = limits(intent, cart.limits);
+    if (!Number.isSafeInteger(quantity) || quantity < 1 || quantity > maxCartQuantity) {
+      return reply('unavailable', `Choose a quantity from 1 to ${maxCartQuantity} portions.`);
+    }
+    const restrictions = combineLimits(cart.limits, limitsFromIntent(intent));
+    const filters = selectionFilters(restrictions, cart.items, quantity);
     const search = blank({
-      ...restrictions, query: intent.restaurant,
+      ...filters, query: intent.restaurant,
       dish_query: intent.dish, cuisine: intent.dish ? undefined : intent.cuisine,
-      max_price: fixedBulk ? undefined : Math.max(1, pricePerDish),
       min_rating: intent.rating, min_spice_level: intent.minSpice, max_spice_level: intent.maxSpice, limit: 20,
     });
     let venues;
-    if (cart.restaurant && !intent.restaurant) {
-      const menu = await call('get_menu', { ...search, restaurant_id: cart.restaurant.id });
+    if (cart.restaurant) {
+      if (intent.restaurant && tokenKey(intent.restaurant) !== tokenKey(cart.restaurant.name)) {
+        return reply('unavailable', `Your cart is from ${cart.restaurant.name}. You can empty it before switching restaurants.`);
+      }
+      const menu = await call('get_menu', { ...search, query: undefined, restaurant_id: cart.restaurant.id });
       venues = !intent.cuisine || tokenKey(menu.restaurant.cuisine) === tokenKey(intent.cuisine)
         ? [{ ...menu.restaurant, matching_dishes: menu.dishes }] : [];
     } else {
@@ -149,12 +212,7 @@ export async function runGenie({ text, user, state, call, emit, model }) {
         .filter(venue => !intent.restaurant || tokenKey(venue.name) === tokenKey(intent.restaurant));
     }
     const candidates = venues.flatMap(venue => venue.matching_dishes.map(dish => ({ dish, venue })))
-      .filter(({ dish }) => dish.price <= pricePerDish || (fixedBulk && dish.price * quantity > highValue))
       .sort((a, b) => {
-        if (fixedBulk && (a.dish.price <= pricePerDish) !== (b.dish.price <= pricePerDish)) {
-          return a.dish.price <= pricePerDish ? -1 : 1;
-        }
-        if (fixedBulk) return a.dish.price - b.dish.price;
         const exact = item => intent.dish && tokenKey(item.dish.name) === tokenKey(intent.dish) ? 1 : 0;
         return exact(b) - exact(a) || b.dish.rating - a.dish.rating
           || a.dish.price - b.dish.price || a.dish.eta_minutes - b.dish.eta_minutes;
@@ -163,7 +221,7 @@ export async function runGenie({ text, user, state, call, emit, model }) {
       if (intent.restaurant && !venues.length) {
         const number = intent.restaurant.match(/\b(\d{1,3})$/)?.[1];
         if (number) {
-          const nearby = await call('search_restaurants', { query: `R${number.padStart(3, '0')}`, limit: 1 });
+          const nearby = await call('search_restaurants', { ...filters, query: `R${number.padStart(3, '0')}`, limit: 1 });
           const [venue] = nearby.restaurants;
           if (venue) {
             state.question = { ...intent, restaurant: undefined };
@@ -181,18 +239,18 @@ export async function runGenie({ text, user, state, call, emit, model }) {
         `${dish.name} · ${venue.name} · ${rupees(dish.price)} · ${dish.eta_minutes} min`).join('\n'), { options });
     }
     const [{ dish }] = candidates;
-    const quote = dish.price * quantity;
-    await call('add_to_cart', {
+    await call('add_to_cart', blank({
       ...restrictions, dish_id: dish.id, quantity,
-      ...(fixedBulk && quote > highValue ? { max_total: quote } : {}),
-    });
-    return preview();
+      expected_revision: cart.items.length ? cart.revision : undefined,
+    }));
+    return await preview();
   } catch (error) {
     if (!(error instanceof CommerceError)) throw error;
     if (error.code === 'INVALID_CONFIRMATION') {
       delete state.preview;
-      return reply('unavailable', 'That preview is no longer valid. Say “checkout” to review the current cart.');
+      return stalePreview();
     }
+    if (error.code === 'CART_CHANGED') return reply('clarification', cartChangedQuestion);
     return reply('unavailable', error.message);
   }
 }

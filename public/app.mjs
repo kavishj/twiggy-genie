@@ -4,6 +4,7 @@ const accountForm = byId('account-form');
 const conversation = byId('conversation');
 const composer = byId('composer');
 const message = byId('message');
+const prompts = [...document.querySelectorAll('[data-prompt]')];
 const labels = {
   search_restaurants: 'Search restaurants', get_menu: 'Read menu', view_cart: 'Check cart',
   add_to_cart: 'Update cart', preview_order: 'Prepare order preview', place_order: 'Place order',
@@ -20,6 +21,7 @@ let token = sessionStorage.getItem('twiggy-token');
 let profile;
 let mode = 'login';
 let queued;
+let reviewedPreviewId = null;
 let busy = false;
 let currentCart;
 let orderChannel;
@@ -76,18 +78,80 @@ function drawCart(cart) {
   currentCart = cart;
   const container = byId('cart-content');
   const items = cart?.items ?? [];
-  byId('cart-count').textContent = items.reduce((count, dish) => count + dish.quantity, 0);
+  const count = items.reduce((total, dish) => total + dish.quantity, 0);
+  byId('cart-count').textContent = count;
+  byId('mobile-cart-count').textContent = count;
   byId('cart-total').textContent = currency.format(cart?.total ?? 0);
-  byId('checkout').disabled = busy || !items.length;
+  const status = byId('cart-status');
+  status.textContent = items.length ? `${cart.restaurant.name} · ${cart.eta_minutes} min` : '';
+  status.hidden = !items.length;
   if (!items.length) {
-    container.replaceChildren(byId('cart-empty-template').content.cloneNode(true));
-    return;
+    container.replaceChildren(element('p', 'Your cart is empty.', 'empty-cart'));
+  } else {
+    container.replaceChildren(...items.map(cartLine));
   }
-  container.replaceChildren(element('p', `${cart.restaurant.name} · ${cart.eta_minutes} min`, 'cart-store'));
-  for (const dish of items) {
-    const row = element('div', '', 'cart-item');
-    row.append(element('span', `${dish.quantity} × ${dish.name}`), element('strong', currency.format(dish.line_total)));
-    container.append(row);
+  updateControls();
+}
+function cartLine(dish) {
+  const row = element('div', '', 'cart-item');
+  row.dataset.dishId = dish.id;
+  const info = element('div');
+  info.append(element('h3', dish.name), element('p', currency.format(dish.line_total)));
+  const quantity = element('div', '', 'quantity');
+  for (const change of [-1, 1]) {
+    if (change === 1) quantity.append(element('span', dish.quantity, 'quantity-value'));
+    const button = element('button', change < 0 ? '−' : '+', 'quantity-button');
+    button.type = 'button';
+    button.dataset.change = change;
+    button.setAttribute('aria-label', `${change < 0 ? 'Remove one' : 'Add one'} ${dish.name}`);
+    if (change > 0 && dish.quantity >= 50) button.dataset.atLimit = 'true';
+    button.addEventListener('click', () => void changeQuantity(dish, change, button));
+    quantity.append(button);
+  }
+  row.append(info, quantity);
+  return row;
+}
+function updateControls() {
+  byId('send').disabled = busy;
+  byId('profile-button').disabled = busy;
+  byId('checkout').disabled = busy || !currentCart?.items.length;
+  for (const prompt of prompts) prompt.disabled = busy;
+  for (const button of document.querySelectorAll('.quantity-button, .chat-actions button')) {
+    button.disabled = busy || button.dataset.atLimit === 'true';
+  }
+}
+async function changeQuantity(dish, change, button) {
+  if (busy) return;
+  const errorMessage = byId('cart-error');
+  errorMessage.hidden = true;
+  busy = true;
+  updateControls();
+  let focusTarget = button;
+  try {
+    const cart = await request('/api/cart/items', {
+      method: 'POST',
+      body: { dish_id: dish.id, operation: 'set', quantity: dish.quantity + change },
+    });
+    conversation.querySelectorAll('.chat-actions').forEach(node => node.remove());
+    reviewedPreviewId = null;
+    drawCart(cart);
+    focusTarget = [...byId('cart-content').querySelectorAll('.cart-item')]
+      .find(row => row.dataset.dishId === dish.id)?.querySelector(`[data-change="${change}"]`);
+  } catch (error) {
+    if (error.status === 401) {
+      resetSession();
+      openAccount();
+    } else {
+      errorMessage.textContent = error.message;
+      errorMessage.hidden = false;
+    }
+  } finally {
+    busy = false;
+    updateControls();
+    if (!account.open && document.activeElement === document.body) {
+      (focusTarget && !focusTarget.disabled ? focusTarget
+        : currentCart?.items.length ? byId('checkout') : byId('cart')).focus({ preventScroll: true });
+    }
   }
 }
 function drawOrder(order) {
@@ -116,10 +180,8 @@ function subscribeOrder(order, chatReply) {
 }
 function setProfile(value) {
   profile = value;
-  byId('profile-button').textContent = profile ? 'My profile' : 'Sign in';
-  const delivery = byId('delivery-city');
-  delivery.textContent = profile ? `Delivering to ${profile.city}` : '';
-  delivery.hidden = !profile;
+  byId('profile-label').textContent = profile?.city ?? 'Sign in';
+  byId('profile-button').setAttribute('aria-label', profile ? `Delivery profile for ${profile.city}` : 'Sign in');
 }
 function fillProfile() {
   for (const name of ['city', 'diet', 'address', 'lat', 'lng', 'budget']) {
@@ -149,9 +211,11 @@ function openAccount() {
 }
 function resetSession() {
   token = null;
+  reviewedPreviewId = null;
   sessionStorage.removeItem('twiggy-token');
   setProfile(null);
   drawCart(null);
+  byId('cart-error').hidden = true;
   orderChannel?.abort();
   chatOrderStatus = undefined;
   byId('tracking').hidden = true;
@@ -159,16 +223,17 @@ function resetSession() {
   byId('welcome').hidden = false;
 }
 
-async function submit(text) {
+async function submit(text, confirmationId = reviewedPreviewId) {
   if (!text || busy) return;
   if (!token) {
-    queued = text;
+    queued = { text, confirmationId };
     openAccount();
     return;
   }
   busy = true;
-  byId('send').disabled = true;
-  drawCart(currentCart);
+  reviewedPreviewId = null;
+  byId('cart-error').hidden = true;
+  updateControls();
   message.value = '';
   byId('welcome').hidden = true;
   conversation.querySelectorAll('.chat-actions').forEach(node => node.remove());
@@ -176,7 +241,10 @@ async function submit(text) {
   const response = element('article', '', 'chat-reply');
   const copy = element('p', 'Checking Twiggy…', 'chat-copy');
   const trace = element('details', '', 'trace');
-  trace.append(element('summary', 'Tool activity'), element('ul'));
+  const summary = element('summary', 'Tool activity');
+  const count = element('span', '', 'trace-count');
+  summary.append(count);
+  trace.append(summary, element('ol'));
   trace.hidden = true;
   response.append(copy, trace);
   conversation.append(response);
@@ -185,6 +253,10 @@ async function submit(text) {
   let finished = false;
   const scroll = () => { conversation.scrollTop = conversation.scrollHeight; };
   scroll();
+  const bounds = conversation.getBoundingClientRect();
+  if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
+    conversation.scrollIntoView({ block: 'nearest' });
+  }
   try {
     await stream('/api/genie/chat', (event, data) => {
       if (event === 'tool') {
@@ -193,9 +265,11 @@ async function submit(text) {
           const item = element('li');
           trace.lastChild.append(item);
           calls.set(data.id, item);
+          count.textContent = `${calls.size} ${calls.size === 1 ? 'call' : 'calls'}`;
         }
         const item = calls.get(data.id);
-        item.textContent = `${labels[data.name] ?? data.name} · ${data.status}${data.ms === undefined ? '' : ` (${data.ms} ms)`}`;
+        const status = data.status === 'running' ? 'Running…' : data.status === 'error' ? 'Failed' : `${data.ms} ms`;
+        item.replaceChildren(element('span', labels[data.name] ?? data.name), element('span', status, 'trace-time'));
         if (data.message) item.title = data.message;
       }
       if (event === 'cart') drawCart(data);
@@ -214,28 +288,29 @@ async function submit(text) {
         if (data.cart) drawCart(data.cart);
         if (data.order) subscribeOrder(data.order, response);
         if (data.preview) {
+          const previewId = data.preview.confirmation_id;
+          reviewedPreviewId = previewId;
           const actions = element('div', '', 'chat-actions');
           const yes = element('button', data.preview.requires_additional_confirmation ? 'Approve total' : 'Place order', 'primary');
           const no = element('button', 'Not yet', 'quiet');
-          yes.addEventListener('click', () => void submit('yes'));
-          no.addEventListener('click', () => void submit('no'));
+          yes.addEventListener('click', () => void submit('yes', previewId));
+          no.addEventListener('click', () => void submit('no', previewId));
           actions.append(yes, no);
           response.append(actions);
         }
       }
       scroll();
-    }, { body: { text } });
+    }, { body: { text, confirmation_id: confirmationId } });
     if (!finished) copy.textContent = 'The connection ended early. Review your cart or track your latest order before trying again.';
   } catch (error) {
     if (error.status === 401) {
       resetSession();
-      queued = text;
+      queued = { text, confirmationId };
       openAccount();
     } else copy.textContent = error.message;
   } finally {
     busy = false;
-    byId('send').disabled = false;
-    drawCart(currentCart);
+    updateControls();
     if (!account.open) message.focus({ preventScroll: true });
   }
 }
@@ -247,7 +322,7 @@ accountForm.elements.city.addEventListener('change', () => {
   accountForm.elements.lat.value = '';
   accountForm.elements.lng.value = '';
 });
-for (const prompt of document.querySelectorAll('[data-prompt]')) {
+for (const prompt of prompts) {
   prompt.addEventListener('click', () => void submit(prompt.dataset.prompt));
 }
 composer.addEventListener('submit', event => {
@@ -296,9 +371,9 @@ accountForm.addEventListener('submit', async event => {
     drawCart(await request('/api/cart'));
     account.close();
     if (queued) {
-      const next = queued;
+      const { text, confirmationId } = queued;
       queued = undefined;
-      void submit(next);
+      void submit(text, confirmationId);
     }
   } catch (error) {
     byId('account-error').textContent = error.message;

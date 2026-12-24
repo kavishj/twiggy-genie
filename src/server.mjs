@@ -10,7 +10,10 @@ import { openStore } from './store.mjs';
 
 const credentials = z.object({ email: z.email().max(254), password: z.string().min(10).max(128) });
 const signup = credentials.extend({ profile: profileSchema });
-const chat = z.object({ text: z.string().trim().min(1).max(2000) });
+const chat = z.object({
+  text: z.string().trim().min(1).max(2000),
+  confirmation_id: z.string().uuid().nullable().optional(),
+});
 const assetPath = fileURLToPath(new URL('../public/', import.meta.url));
 
 function rateLimit(max, interval) {
@@ -171,12 +174,12 @@ export async function startServer({
   }, authenticate, (req, res) => handleMcp(req, res, commerce, store));
 
   app.post('/api/genie/chat', authenticate, async (req, res) => {
-    const { text } = chat.parse(req.body);
+    const { text, confirmation_id: confirmationId } = chat.parse(req.body);
     const id = req.user.id;
     if (busy.has(id)) throw new CommerceError('CHAT_BUSY', 'Wait for Genie to finish responding.', 409);
     busy.add(id);
     openEvents(res);
-    const state = store.conversation(id) ?? {};
+    const state = store.conversation(req.token) ?? {};
     let client;
     try {
       client = await connectTwiggy(`${baseURL}/mcp`, req.token);
@@ -195,8 +198,8 @@ export async function startServer({
           throw error;
         }
       };
-      const result = await runGenie({ text, user: req.user, state, call, emit, model });
-      store.saveConversation(id, state);
+      const result = await runGenie({ text, confirmationId, user: req.user, state, call, emit, model });
+      store.saveConversation(req.token, state);
       for (const chunk of result.message.match(/.{1,48}(?:\s|$)|\S+\s*/gs) ?? [result.message]) {
         emit('text', { text: chunk });
         await new Promise(resolve => setTimeout(resolve, 10));

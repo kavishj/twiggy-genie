@@ -25,6 +25,7 @@ export function canonicalAllergens(values) {
 const short = z.string().trim().min(1).max(120);
 const list = z.array(short).max(30);
 const money = z.number().int().positive().max(100_000);
+export const maxCartQuantity = 50;
 const minutes = z.number().int().positive().max(300);
 const diet = z.enum(diets);
 const city = z.enum(cities);
@@ -91,8 +92,9 @@ export const toolContracts = {
   add_to_cart: {
     description: 'Add a dish or edit your cart. Use set to change quantity (zero removes), replace with replace_dish_id to swap atomically, or clear to empty the cart. Pass user-stated diet, allergen exclusions, total and ETA limits so they persist through checkout.',
     input: z.object({ ...limitFields, dish_id: short.optional(), dishId: short.optional(),
-      quantity: z.number().int().min(0).max(50).optional(),
-      operation: z.enum(['add', 'set', 'replace', 'clear']).default('add'), replace_dish_id: short.optional() }),
+      quantity: z.number().int().min(0).max(maxCartQuantity).optional(),
+      operation: z.enum(['add', 'set', 'replace', 'clear']).default('add'), replace_dish_id: short.optional(),
+      expected_revision: short.optional() }),
     output: cart,
   },
   view_cart: {
@@ -101,7 +103,7 @@ export const toolContracts = {
   },
   preview_order: {
     description: 'Preview the exact cart and return a five-minute confirmation_id. Show the preview and wait for explicit approval before calling place_order. If requires_additional_confirmation is true, obtain explicit approval of the high total, call preview_order with acknowledge_confirmation_id, show the new preview and wait for final approval.',
-    input: z.object({ acknowledge_confirmation_id: short.optional() }),
+    input: z.object({ acknowledge_confirmation_id: short.optional(), exclude_allergens: list.optional() }),
     output: z.object({
       confirmation_id: short, expires_at: z.string(), requires_additional_confirmation: z.boolean(), cart,
     }),

@@ -15,11 +15,13 @@ flowchart LR
 
 ## Commerce boundaries
 
-The HTTP entry points resolve an account from an opaque bearer token. SQLite stores a digest of each token and its expiry. Account passwords use salted scrypt. The authenticated account determines the scope of every cart, confirmation, conversation and order query.
+The HTTP entry points resolve an account from an opaque bearer token. SQLite stores a digest of each token and its expiry. Account passwords use salted scrypt. Carts, commerce confirmations and orders belong to an account. Genie conversation state belongs to the authenticated login session.
 
 The restaurant and dish JSON files preserve the dataset IDs. Search projects structured catalogue fields and leaves descriptions outside all tool and REST responses. Restaurant availability follows the dataset's `is_open` flag. Search filters use dish matches for price, spice, diet, allergens and ETA, and restaurant records for cuisine and rating. ETA adds preparation time to an estimated road distance derived from the restaurant and delivery coordinates. A cart uses its slowest dish ETA and has one restaurant.
 
 A cart mutation validates the entire resulting cart, including previously added items. Additional cart restrictions can tighten diet, allergens, total or ETA. The profile and catalogue are checked again on preview and placement. For allergy checks, commerce combines the dataset's tags with allergen terms in dish names. It declines cart writes when an allergen falls outside the dataset's supported vocabulary. The dataset models listed ingredients and does not provide cross-contact information.
+
+Genie combines profile, cart and request restrictions before suggesting additions or replacements. It uses the strictest diet, all exclusions, and the lowest stated budget and ETA caps. The profile budget is the default until the user states a cap. Browse prices account for dishes already in the cart, and a swap frees the cost of the line it replaces. Commerce uses the same restrictions to check the resulting cart inside the write transaction.
 
 ## Confirmation and orders
 
@@ -31,7 +33,11 @@ The simulator maps elapsed time since placement to `PLACED → ACCEPTED → PREP
 
 ## Genie decisions
 
-Genie keeps the most recent preview and clarification context per user. It asks one question when a request is vague or when a cart edit lacks a unique target. A food request with enough detail searches for eligible dishes. A cart edit uses the same MCP tool as an external client, then generates a fresh preview. Only an explicit approval on a turn with an active preview reaches the placement path.
+Genie keeps the latest preview and clarification context for each login session. The browser sends the ID from the preview shown in its tab with approval. A stale ID or an ID from another session cannot approve that session’s current cart. Text-only chat clients that omit the ID can approve the preview in their own login session. The commerce transaction still checks the confirmation ID and cart revision.
+
+When Genie needs an item, quantity or replacement before editing a cart, it keeps the requested edit and asks for the missing detail. It checks the original cart revision before resuming and again inside the write transaction. Negated commands discard the pending edit without changing the cart or an order.
+
+Genie resolves stated allergies before searching or changing the cart. It asks one question when the allergen is missing or the catalogue cannot verify it. Recognized allergens apply for the chat session and are included in cart writes. Checkout evaluates them alongside saved cart and profile restrictions, including when the user mentions an allergy after an item has already been added.
 
 The optional model converts otherwise unrecognized messages into a validated set of food terms. Genie sends the user's message to the configured provider when this fallback is needed. Dataset descriptions, profile data, confirmation IDs and tool outputs stay within Twiggy. The model has no access to checkout.
 

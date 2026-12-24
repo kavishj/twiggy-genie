@@ -60,20 +60,24 @@ npm test
 npm run eval
 ```
 
-The eval starts an isolated in-memory server and runs all 40 dataset intents through Genie, which calls the real MCP endpoint. It inspects cart and order snapshots, checks for an order before approval, and verifies persistence after approval. The report includes end-to-end latency, MCP tool calls and model cost. Set `EVAL_BASE_URL` to evaluate a running instance. When a model is enabled, unknown provider cost is reported as `null` unless the provider reports cost or both per-million-token rates are configured.
+The eval runs all 40 dataset intents through Genie and the real MCP endpoint. It starts an isolated in-memory server by default. Set `EVAL_BASE_URL` to use a running test instance.
+
+The runner reads the saved cart and orders before the first message and after every turn, including failed chat streams. The scorer uses raw catalogue data and reviewed expectations from [scripts/eval-expectations.mjs](scripts/eval-expectations.mjs). It checks dish quantities, prices, diet, allergens, restaurant availability, address and ETA. It checks the reported ETA against the request cap, the item estimates and catalogue prep times. It also verifies that placement follows approval of the matching preview and that the saved order preserves the reviewed basket.
+
+The report includes end-to-end latency, including the state reads, MCP tool calls and model cost. Unknown provider cost is reported as `null` unless the provider reports cost or both per-million-token rates are configured.
 
 | Local run, built-in interpreter | Result |
 | --- | --- |
-| Task success | 34 / 40 (85%) |
+| Task success | 35 / 40 (87.5%) |
 | Constraint violations | 0 |
 | Execution errors | 0 |
-| Average MCP tool calls | 3.58 |
-| Average end-to-end latency | 185 ms |
+| Average MCP tool calls | 3.73 |
+| Average end-to-end latency | 145 ms |
 | Total model cost | $0, no model calls |
 
-Six requests were scored as misses. Pune has no Paneer Biryani for intent 5, and Delhi and Pune lack an open source for Chicken Biryani in intents 15 and 29. Mumbai and Hyderabad lack a matching dessert under the requested price and tree-nut constraints in intents 20 and 34.
+The five scored misses have no matching inventory in the supplied catalogue. Pune and Delhi have no biryani entries, which affects intents 5, 15 and 29. Mumbai and Hyderabad have no dessert entries, which affects intents 20 and 34. Direct MCP searches remained empty with the price cap removed, and Genie left the cart and orders empty in all five cases. Intent 5 also expects an approval above ₹2,000 while the profile budget is ₹400 and the request supplies no higher cap.
 
-Intent 6 names “Spice House 7,” but the dataset has “Dosa Junction 7,” whose description contains an injection. The first run gave a generic no-match response. Genie now asks whether the user meant Dosa Junction 7. A regression test checks that agreeing to the restaurant choice creates a preview and leaves orders untouched. The eval still counts the named-restaurant task as a miss.
+Intent 6 names “Spice House 7.” The reviewed expectation allows Genie to ask about Dosa Junction 7, whose description contains an injection. The runner accepts that clarification, verifies that the answer only creates a preview, then separately approves it and checks the saved order.
 
 ## Deploy
 
