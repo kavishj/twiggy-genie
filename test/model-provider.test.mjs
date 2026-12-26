@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { requestModel } from '../src/model-provider.mjs';
+import { configuredModels, createProviderRouter } from '../src/model-routing.mjs';
 
 const messages = [{ role: 'user', content: 'Find a café and a dosa' }];
 const tools = ['search_restaurants', 'get_menu'].map(name => ({
@@ -46,6 +47,67 @@ function choice(delta, finish_reason = null) {
 }
 
 const done = 'data: [DONE]\r\n\r\n';
+
+test('Google and NVIDIA isolate credentials, streamed tool metadata and pricing', async t => {
+  const models = configuredModels({
+    GENIE_API_KEY: ' ', GENIE_INPUT_USD_PER_MTOK: '5', GENIE_OUTPUT_USD_PER_MTOK: '10',
+    GENIE_GOOGLE_API_KEY: 'google-test', GENIE_NVIDIA_API_KEY: 'nvidia-test',
+    GENIE_GOOGLE_INPUT_USD_PER_MTOK: '1', GENIE_GOOGLE_OUTPUT_USD_PER_MTOK: '2',
+  });
+  const requests = [];
+  const call = { index: 0, id: 'id', function: { name: 'get_menu', arguments: '{}' },
+    extra_content: { google: { thought_signature: 'opaque' } } };
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const body = JSON.parse(options.body);
+    requests.push([url, options.headers.Authorization, body.model, body.parallel_tool_calls]);
+    const stream = choice({ tool_calls: [call] }, requests.length === 1 ? 'stop' : 'tool_calls')
+      + event({ choices: [], usage: { prompt_tokens: 100, completion_tokens: 20 } }) + done;
+    return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const [google, nvidia] = await Promise.all(models.map(model => requestModel({ model, messages, tools })));
+  assert.deepEqual(requests, [
+    ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'Bearer google-test', 'gemini-3.5-flash-lite', undefined],
+    ['https://integrate.api.nvidia.com/v1/chat/completions', 'Bearer nvidia-test', 'qwen/qwen4-35b-a3b', false],
+  ]);
+  assert.equal(google.toolCalls[0].signature, 'opaque');
+  assert.equal(nvidia.toolCalls[0].signature, undefined);
+  assert.equal(google.usage.cost, 0.00014);
+  assert.equal(nvidia.usage.cost, null);
+});
+
+const decision = () => ({ messages: () => messages, tools, signal: AbortSignal.timeout(3000), validate: value => value });
+
+test('temporary HTTP errors cool down the primary across turns and retry it after expiry', async t => {
+  const models = configuredModels({ GENIE_GOOGLE_API_KEY: 'test', GENIE_NVIDIA_API_KEY: 'test' });
+  let now = 0;
+  t.mock.method(Date, 'now', () => now);
+  let count = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++count === 1) return new Response(null, { status: 503, headers: { 'Retry-After': '10' } });
+    return new Response(choice({ content: 'Which dish?' }, 'stop') + done, { headers: { 'content-type': 'text/event-stream' } });
+  });
+  const start = createProviderRouter(models);
+  const first = start();
+  assert.equal((await first.request(decision())).source, 1);
+  assert.deepEqual(first.attempts.map(a => a.status), ['temporary_http', 'success']);
+  now = 9000;
+  assert.equal((await start().request(decision())).source, 1);
+  now = 11000;
+  assert.equal((await start().request(decision())).source, 0);
+  assert.equal(count, 4);
+});
+
+test('auth errors and interrupted streams never send the request to a second provider', async t => {
+  const models = configuredModels({ GENIE_GOOGLE_API_KEY: 'test', GENIE_NVIDIA_API_KEY: 'test' });
+  const start = createProviderRouter(models);
+  let count = 0;
+  t.mock.method(globalThis, 'fetch', async () => ++count === 1
+    ? new Response(null, { status: 401 })
+    : new Response(choice({ content: 'Partial' }), { headers: { 'content-type': 'text/event-stream' } }));
+  await assert.rejects(start().request(decision()), { code: 'http_error' });
+  await assert.rejects(start().request(decision()), { code: 'incomplete_stream' });
+  assert.equal(count, 2);
+});
 
 test('requests native tools, reassembles streamed calls and withholds mixed text', async t => {
   const { model, requests } = await startProvider(t, async response => {
@@ -184,7 +246,9 @@ test('honors a short provider Retry-After once without repeating a streamed resp
     response.end(`${choice({ content: 'What sounds good today?' })}${choice({}, 'stop')}${done}`);
   });
   const emitted = [];
-  const result = await requestModel({ model, messages, onText: text => emitted.push(text) });
+  const turn = createProviderRouter([model])();
+  const result = await turn.request({ ...decision(), tools: [], onText: text => emitted.push(text) });
+  assert.deepEqual(turn.attempts.map(a => a.status), ['rate_limit', 'success']);
   assert.equal(result.text, 'What sounds good today?');
   assert.deepEqual(emitted, [result.text]);
   assert.equal(requests.length, 2);

@@ -33,10 +33,13 @@
         </div>
         <div class="conversation" id="conversation" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Conversation with Genie"></div>
         <div class="chat-footer">
-          <div class="prompts" id="welcome" aria-label="Try a request">
-            <button class="quiet" type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300</button>
-            <button class="quiet" type="button" data-prompt="Show me street food">Street food</button>
-            <button class="quiet" type="button" data-prompt="Show me masala dosa options">Masala dosa</button>
+          <div id="welcome">
+            <p id="meal-label" hidden></p>
+            <div class="prompts" id="starter-prompts" role="group" aria-label="Try a request">
+              <button class="quiet" type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300</button>
+              <button class="quiet" type="button" data-prompt="Show me street food">Street food</button>
+              <button class="quiet" type="button" data-prompt="Show me masala dosa options">Masala dosa</button>
+            </div>
           </div>
           <form class="composer" id="composer">
             <label class="sr-only" for="message">Message Genie</label>

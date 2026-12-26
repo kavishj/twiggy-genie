@@ -37,25 +37,29 @@ export function rememberModelExchange(state, profile, text, result) {
 
 export function modelTranscript({ state, profile, text, facts }) {
   const history = recentHistory(state, profile);
-  const current = {
-    role: 'user', content: JSON.stringify({ request: redact(text, profile), session_context: facts }),
-  };
+  const current = { request: redact(text, profile), session_context: facts };
   const exchanges = [];
   let characters = 0;
   return {
-    messages(instructions) {
-      return [{ role: 'system', content: instructions }, ...history, current,
-        ...exchanges.flatMap(exchange => exchange.messages)];
+    messages(instructions, source) {
+      // Foreign tool IDs and Gemini signatures belong only to the issuing provider.
+      const prior = exchanges.filter(exchange => exchange.source !== source)
+        .map(({ name, result }) => ({ name, result }));
+      const content = JSON.stringify(prior.length ? { ...current, previous_tool_results: prior } : current);
+      return [{ role: 'system', content: instructions }, ...history, { role: 'user', content },
+        ...exchanges.filter(exchange => exchange.source === source).flatMap(exchange => exchange.messages)];
     },
-    record({ id, name, input }, result) {
+    record({ action, source }, result) {
+      const { id, name, input, signature } = action;
       const messages = [
         { role: 'assistant', content: null, tool_calls: [
-          { id, type: 'function', function: { name, arguments: JSON.stringify(input) } },
+          { id, type: 'function', function: { name, arguments: signature ? action.arguments : JSON.stringify(input) },
+            ...(signature && { extra_content: { google: { thought_signature: signature } } }) },
         ] },
         { role: 'tool', tool_call_id: id, content: JSON.stringify(result) },
       ];
       const size = JSON.stringify(messages).length;
-      exchanges.push({ messages, size });
+      exchanges.push({ messages, size, source, name, result });
       characters += size;
       while (exchanges.length > exchangeLength || characters > exchangeCharacters && exchanges.length > 1) {
         characters -= exchanges.shift().size;

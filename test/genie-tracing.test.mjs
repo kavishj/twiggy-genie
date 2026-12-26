@@ -71,11 +71,18 @@ test('the collector receives only allowlisted metadata in model and MCP child sp
   });
   toolSpan.finish({ status: privateText, error: new Error(privateText), result: privateText });
   turn.startSpan({ type: 'tool', name: privateText }).finish({ status: 'success' });
-  turn.finish({ status: 'success', output: privateText, token: privateText });
+  turn.finish({ status: 'success', output: privateText, token: privateText,
+    steps: [{ code: privateText }, { code: 'matches', count: 3, message: privateText },
+      { code: 'search_filters', proposed: [privateText, 'dish_query'], applied: ['max_total', privateText] }],
+  });
 
   const { body } = await collector.received;
   assert.equal(body.post.length, 3);
   const [root, llm, tool] = body.post;
+  assert.deepEqual(root.outputs.decisions, [
+    { code: 'matches', count: 3 },
+    { code: 'search_filters', proposed: ['dish_query'], applied: ['max_total'] },
+  ]);
   assert.equal(root.extra.metadata.mode, 'model');
   for (const child of [llm, tool]) {
     assert.equal(child.parent_run_id, root.id);

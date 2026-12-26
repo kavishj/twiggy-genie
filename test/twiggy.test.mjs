@@ -84,6 +84,41 @@ test('MCP authenticates, exposes schemas, filters menus and omits catalogue inst
   }
 });
 
+test('meal suggestions follow India time and only show dishes the customer can browse', async t => {
+  const originalTime = time;
+  t.after(() => { time = originalTime; });
+  const path = '/api/genie/meal-suggestions';
+  assert.equal((await request(path)).status, 401);
+  const client = await user({ diet: 'jain', allergens: ['dairy'], budget: 400 });
+  const suggestions = async timestamp => {
+    time = Date.parse(timestamp);
+    const response = await request(path, null, client.token);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+
+  const breakfast = await suggestions('2026-12-26T03:30:00Z'); // 9 AM IST
+  const dinner = await suggestions('2026-12-26T13:30:00Z'); // 7 PM IST
+  assert.equal(breakfast.label, 'Breakfast ideas');
+  assert.equal(dinner.label, 'Dinner ideas');
+  assert.ok(breakfast.suggestions.length > 0 && dinner.suggestions.length > 0);
+  assert.notDeepEqual(breakfast.suggestions, dinner.suggestions);
+  for (const { dish, restaurant } of [...breakfast.suggestions, ...dinner.suggestions]) {
+    const result = await client.call('search_restaurants', { dish_query: dish, limit: 30 });
+    const source = result.restaurants.find(venue => venue.name === restaurant);
+    assert.ok(source?.is_open && source.city === 'Bengaluru');
+    assert.ok(source.matching_dishes.every(item => item.jain_friendly && !item.allergens.includes('dairy') && item.price <= 400));
+  }
+
+  const { dish, restaurant } = dinner.suggestions[0];
+  assert.equal((await send(client.token, `Show me ${dish} options from ${restaurant}`)).kind, 'options');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+  assert.deepEqual((await (await request('/api/orders', null, client.token)).json()).orders, []);
+
+  await send(client.token, 'I have a sesame allergy.');
+  assert.deepEqual((await request(path, null, client.token).then(response => response.json())).suggestions, []);
+});
+
 test('cart writes reject profile and request-specific diet, allergies, closed restaurants and budget violations', async () => {
   const client = await user({ budget: 300 });
   await rejectsCode(add(client), 'BUDGET_EXCEEDED');

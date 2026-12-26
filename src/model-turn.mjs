@@ -39,10 +39,11 @@ function readDecision(response, offered) {
   try { input = JSON.parse(action.arguments); } catch { throw malformed(); }
   const result = schemas[action.name].safeParse(input);
   if (!result.success) throw malformed();
-  return { text: response.text, action: { id: action.id, name: action.name, input: result.data } };
+  return { text: response.text, action: { id: action.id, name: action.name, input: result.data,
+    signature: action.signature, arguments: action.arguments } };
 }
 
-export function createModelTurn({ transcript, model, requestModel, turn, signal, emit, action, browse, cartEdit }) {
+export function createModelTurn({ transcript, inference, signal, emit, action, browse, cartEdit }) {
   const offered = offeredTools({ action, browse, cartEdit });
   const tools = offered.map(name => definitions[name]);
   const usage = { inputTokens: 0, outputTokens: 0, cost: 0 };
@@ -52,30 +53,25 @@ export function createModelTurn({ transcript, model, requestModel, turn, signal,
       signal.throwIfAborted();
       if (steps >= maxSteps) throw new Error('MODEL_LIMIT');
       steps += 1;
-      const span = turn?.startSpan({ type: 'llm', name: model.model });
       const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
-      try {
-        const instructions = onQuestionText ? `${systemPrompt}\n${questionPrompt}` : systemPrompt;
-        const response = await requestModel({
-          model, tools: onQuestionText ? [] : tools, signal: requestSignal, messages: transcript.messages(instructions),
-          onText: onQuestionText && (chunk => { if (!requestSignal.aborted) onQuestionText(chunk); }),
-        });
-        requestSignal.throwIfAborted();
-        for (const name of Object.keys(usage)) {
-          const value = response?.usage?.[name];
-          usage[name] = Number.isFinite(value) && usage[name] !== null ? usage[name] + value : null;
-        }
-        const decision = readDecision(response, onQuestionText ? [] : offered);
-        span?.finish({ status: 'success', usage: response.usage });
-        return decision;
-      } catch (error) {
-        const status = ['timeout', 'aborted'].includes(error?.code) ? error.code : 'error';
-        span?.finish({ status });
-        throw error;
-      }
+      const instructions = onQuestionText ? `${systemPrompt}\n${questionPrompt}` : systemPrompt;
+      return inference.request({
+        messages: source => transcript.messages(instructions, source),
+        tools: onQuestionText ? [] : tools, signal: requestSignal,
+        onText: onQuestionText && (chunk => { if (!requestSignal.aborted) onQuestionText(chunk); }),
+        validate(response) {
+          for (const name of Object.keys(usage)) {
+            const value = response?.usage?.[name];
+            usage[name] = Number.isFinite(value) && usage[name] !== null ? usage[name] + value : null;
+          }
+          const decision = readDecision(response, onQuestionText ? [] : offered);
+          emit('decision', { code: decision.action ? 'model_' + decision.action.name : 'model_text' });
+          return decision;
+        },
+      });
     },
     finish(error) {
-      if (steps) emit('usage', { ...usage, ...(error && { cost: null, error }) });
+      if (steps) emit('usage', { ...usage, attempts: inference.attempts, ...(error && { cost: null, error }) });
     },
   };
 }

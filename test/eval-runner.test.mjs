@@ -97,3 +97,32 @@ test('a single unpriced follow-up makes the full model cost unknown', async t =>
   assert.equal(response.code, 0);
   assert.equal(response.summary.totalModelCostUsd, null);
 });
+
+test('fallback attempts are visible per case and prevent a single-provider score label', async t => {
+  const response = await runAgainst(t, 'model', ({ text }) => [
+    ['mode', modelIdentity],
+    ['usage', { inputTokens: 10, outputTokens: 2, cost: 0.01, attempts: text === 'yes'
+      ? [{ provider: 'backup.invalid', model: 'backup', status: 'success', fallback: true }]
+      : [{ ...modelIdentity, status: 'success', fallback: false }] }],
+  ]);
+  assert.equal(response.code, 0);
+  assert.equal(response.summary.provider, 'mixed');
+  assert.equal(response.summary.primary.provider, 'fixture.invalid');
+  assert.deepEqual(response.summary.fallbackCases, [6]);
+  assert.match(response.stdout, /backup\.invalid\/backup \(success\)/);
+});
+
+test('each eval turn prints safe decision metadata and its own LangSmith trace ID', async t => {
+  const id = '550e8400-e29b-41d4-a716-446655440000';
+  const response = await runAgainst(t, 'model', () => [
+    ['mode', { ...modelIdentity, traceId: id }],
+    ['decisions', { steps: [
+      { code: 'search_filters', proposed: ['query', 'private-value'], applied: ['max_price'] },
+      { code: 'matches', count: 4, text: 'private-value' }, { code: 'private-value' },
+    ] }],
+    ['usage', { inputTokens: 10, outputTokens: 2, cost: 0.01 }],
+  ]);
+  assert.ok(response.stdout.includes('case 6 turn 2  trace=' + id));
+  assert.match(response.stdout, /search_filters\(query -> max_price\) > matches=4/);
+  assert.doesNotMatch(response.stdout, /private-value/);
+});

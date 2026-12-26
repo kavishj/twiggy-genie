@@ -41,12 +41,17 @@ async function* readEvents(body) {
   }
 }
 
-function appendToolCall(calls, part) {
+function appendToolCall(calls, part, google) {
   if (!Number.isSafeInteger(part?.index) || part.index < 0 ||
       (part.type != null && part.type !== 'function') || (part.function != null && !isObject(part.function))) {
     throw malformed('Model returned an invalid tool call.');
   }
   const call = calls.get(part.index) ?? { id: '', name: '', arguments: '' };
+  const signature = google ? part.extra_content?.google?.thought_signature : undefined;
+  if (signature != null) {
+    if (typeof signature !== 'string' || signature.length > 65_536) throw malformed('Invalid tool signature.');
+    call.signature = signature;
+  }
   const fragments = { id: part.id, name: part.function?.name, arguments: part.function?.arguments };
   for (const [key, fragment] of Object.entries(fragments)) {
     if (fragment == null) continue;
@@ -80,7 +85,7 @@ function completeUsage(usage, config) {
   return { inputTokens, outputTokens, cost };
 }
 
-async function readCompletion(body, hasTools, onText) {
+async function readCompletion(body, hasTools, onText, google) {
   const textParts = [];
   const calls = new Map();
   let finishReason;
@@ -106,7 +111,7 @@ async function readCompletion(body, hasTools, onText) {
     if (delta.function_call != null) throw malformed('Model returned an unsupported function call.');
     if (delta.tool_calls != null) {
       if (!hasTools || !Array.isArray(delta.tool_calls)) throw malformed('Model returned an invalid tool call.');
-      for (const part of delta.tool_calls) appendToolCall(calls, part);
+      for (const part of delta.tool_calls) appendToolCall(calls, part, google);
     }
     if (delta.content != null && typeof delta.content !== 'string') throw malformed('Model returned invalid text.');
     if (delta.content) {
@@ -121,7 +126,9 @@ async function readCompletion(body, hasTools, onText) {
   if (finishReason === 'length') throw new ModelProviderError('length', 'Model reached its response limit.');
   if (finishReason === 'content_filter') throw new ModelProviderError('content_filter', 'Model declined to generate a completion.');
   const expectedFinish = calls.size ? 'tool_calls' : 'stop';
-  if (finishReason !== expectedFinish) throw malformed('Model returned an invalid completion reason.');
+  if (finishReason !== expectedFinish && !(google && calls.size && finishReason === 'stop')) {
+    throw malformed('Model returned an invalid completion reason.');
+  }
   const toolCalls = completeToolCalls(calls);
   if (hasTools && !toolCalls.length && onText) {
     for (const part of textParts) onText(part);
@@ -129,7 +136,14 @@ async function readCompletion(body, hasTools, onText) {
   return { text: textParts.join(''), toolCalls, usage };
 }
 
-export async function requestModel({ model, messages, tools = [], signal, onText }) {
+function retryDelay(response) {
+  const value = response.headers.get('retry-after')?.trim();
+  if (!value) return;
+  const ms = /^\d+(\.\d+)?$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  if (Number.isFinite(ms)) return Math.max(0, ms) + 250;
+}
+
+export async function requestModel({ model, messages, tools = [], signal, onText, allowRetry = true, onRetry }) {
   if (!model?.key || !model.base || !model.model) {
     throw new ModelProviderError('configuration', 'Model provider configuration is incomplete.');
   }
@@ -137,25 +151,34 @@ export async function requestModel({ model, messages, tools = [], signal, onText
   const hasTools = tools.length > 0;
   try {
     const url = `${model.base.replace(/\/+$/, '')}/chat/completions`;
+    const google = new URL(url).hostname === 'generativelanguage.googleapis.com';
     const options = {
       method: 'POST', signal: requestSignal, redirect: 'error',
       headers: { Authorization: `Bearer ${model.key}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify({
-        model: model.model, messages, ...(hasTools && { tools, parallel_tool_calls: false }),
+        model: model.model, messages, ...(hasTools && { tools }),
+        ...(hasTools && !google && { parallel_tool_calls: false }),
         stream: true, stream_options: { include_usage: true },
       }),
     };
     let response = await fetch(url, options);
-    const retryAfter = response.headers.get('retry-after')?.trim();
-    if (response.status === 429 && /^[0-6]$/.test(retryAfter ?? '')) {
+    const retryAfter = retryDelay(response);
+    if (allowRetry && response.status === 429 && retryAfter <= 6250) {
       await response.body?.cancel();
       // An explicit rejection can be retried once before any model output or tool action.
-      await delay(Number(retryAfter) * 1000 + 250, undefined, { signal: requestSignal });
+      await delay(retryAfter, undefined, { signal: requestSignal });
+      onRetry?.();
       response = await fetch(url, options);
     }
     if (!response.ok) {
       await response.body?.cancel();
-      if (response.status === 429) throw new ModelProviderError('rate_limit', 'Model provider rate limit reached.');
+      if ([429, 502, 503, 504].includes(response.status)) {
+        const error = response.status === 429
+          ? new ModelProviderError('rate_limit', 'Model provider rate limit reached.')
+          : new ModelProviderError('temporary_http', 'Model provider temporarily unavailable.');
+        error.retryAfterMs = retryDelay(response);
+        throw error;
+      }
       throw new ModelProviderError('http_error', `Model provider returned HTTP ${response.status}.`);
     }
     const mediaType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
@@ -163,7 +186,7 @@ export async function requestModel({ model, messages, tools = [], signal, onText
       await response.body?.cancel();
       throw malformed('Model provider did not return an event stream.');
     }
-    const completion = await readCompletion(response.body, hasTools, onText);
+    const completion = await readCompletion(response.body, hasTools, onText, google);
     return { ...completion, usage: completeUsage(completion.usage, model) };
   } catch (error) {
     if (error instanceof ModelProviderError) throw error;

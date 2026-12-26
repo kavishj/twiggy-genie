@@ -4,7 +4,10 @@ const accountForm = byId('account-form');
 const conversation = byId('conversation');
 const composer = byId('composer');
 const message = byId('message');
-const prompts = [...document.querySelectorAll('[data-prompt]')];
+const welcome = byId('welcome');
+const promptGroup = byId('starter-prompts');
+const mealLabel = byId('meal-label');
+const defaultPrompts = [...promptGroup.children];
 const labels = {
   search_restaurants: 'Search restaurants', get_menu: 'Read menu', view_cart: 'Check cart',
   add_to_cart: 'Update cart', preview_order: 'Prepare order preview', place_order: 'Place order',
@@ -26,6 +29,7 @@ let busy = false;
 let currentCart;
 let orderChannel;
 let chatOrderStatus;
+let suggestionRequest;
 
 function element(tag, content = '', className) {
   const node = document.createElement(tag);
@@ -75,6 +79,7 @@ async function stream(path, onEvent, { body, signal } = {}) {
 }
 
 function drawCart(cart) {
+  const changed = currentCart?.revision !== cart?.revision;
   currentCart = cart;
   const container = byId('cart-content');
   const items = cart?.items ?? [];
@@ -91,6 +96,7 @@ function drawCart(cart) {
     container.replaceChildren(...items.map(cartLine));
   }
   updateControls();
+  if (changed) void refreshMealSuggestions({ reset: true });
 }
 function cartLine(dish) {
   const row = element('div', '', 'cart-item');
@@ -115,7 +121,7 @@ function updateControls() {
   byId('send').disabled = busy;
   byId('profile-button').disabled = busy;
   byId('checkout').disabled = busy || !currentCart?.items.length;
-  for (const prompt of prompts) prompt.disabled = busy;
+  for (const prompt of promptGroup.children) prompt.disabled = busy;
   for (const button of document.querySelectorAll('.quantity-button, .chat-actions button')) {
     button.disabled = busy || button.dataset.atLimit === 'true';
   }
@@ -182,6 +188,46 @@ function setProfile(value) {
   profile = value;
   byId('profile-label').textContent = profile?.city ?? 'Sign in';
   byId('profile-button').setAttribute('aria-label', profile ? `Delivery profile for ${profile.city}` : 'Sign in');
+  void refreshMealSuggestions({ reset: true });
+}
+
+async function refreshMealSuggestions({ reset = false } = {}) {
+  suggestionRequest?.abort();
+  if (reset) drawMealSuggestions('', []);
+  if (!profile || welcome.hidden) return;
+
+  const controller = new AbortController();
+  suggestionRequest = controller;
+  try {
+    const response = await fetch('/api/genie/meal-suggestions', {
+      headers: headersFor(), signal: controller.signal,
+    });
+    if (!response.ok) return;
+    const { label, suggestions } = await response.json();
+    if (controller.signal.aborted || welcome.hidden) return;
+    drawMealSuggestions(label, suggestions);
+  } catch {
+    // The composer works even when suggestions are unavailable.
+  }
+}
+function drawMealSuggestions(label, suggestions) {
+  mealLabel.textContent = label;
+  mealLabel.hidden = !suggestions.length;
+  if (suggestions.length) {
+    promptGroup.setAttribute('aria-labelledby', mealLabel.id);
+    promptGroup.removeAttribute('aria-label');
+    promptGroup.replaceChildren(...suggestions.map(({ dish, restaurant }) => {
+      const button = element('button', dish, 'quiet');
+      button.type = 'button';
+      button.dataset.prompt = `Show me ${dish} options from ${restaurant}`;
+      return button;
+    }));
+  } else {
+    promptGroup.removeAttribute('aria-labelledby');
+    promptGroup.setAttribute('aria-label', 'Try a request');
+    promptGroup.replaceChildren(...defaultPrompts);
+  }
+  updateControls();
 }
 function fillProfile() {
   for (const name of ['city', 'diet', 'address', 'lat', 'lng', 'budget']) {
@@ -220,7 +266,7 @@ function resetSession() {
   chatOrderStatus = undefined;
   byId('tracking').hidden = true;
   conversation.querySelectorAll('.chat-user, .chat-reply').forEach(node => node.remove());
-  byId('welcome').hidden = false;
+  welcome.hidden = false;
 }
 
 async function submit(text, confirmationId = reviewedPreviewId) {
@@ -235,7 +281,8 @@ async function submit(text, confirmationId = reviewedPreviewId) {
   byId('cart-error').hidden = true;
   updateControls();
   message.value = '';
-  byId('welcome').hidden = true;
+  welcome.hidden = true;
+  suggestionRequest?.abort();
   conversation.querySelectorAll('.chat-actions').forEach(node => node.remove());
   conversation.append(element('div', text, 'chat-user'));
   const response = element('article', '', 'chat-reply');
@@ -350,9 +397,13 @@ accountForm.elements.city.addEventListener('change', () => {
   accountForm.elements.lat.value = '';
   accountForm.elements.lng.value = '';
 });
-for (const prompt of prompts) {
-  prompt.addEventListener('click', () => void submit(prompt.dataset.prompt));
-}
+promptGroup.addEventListener('click', event => {
+  const prompt = event.target.closest('[data-prompt]');
+  if (prompt) void submit(prompt.dataset.prompt);
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) void refreshMealSuggestions();
+});
 composer.addEventListener('submit', event => {
   event.preventDefault();
   void submit(message.value.trim());

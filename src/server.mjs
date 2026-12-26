@@ -6,9 +6,10 @@ import { OAuth2Client } from 'google-auth-library';
 import { CommerceError, createCommerce } from './commerce.mjs';
 import { cities, diets, profileSchema, toolContracts } from './contracts.mjs';
 import { runGenie } from './genie.mjs';
-import { createGenieTracer } from './genie-tracing.mjs';
+import { createGenieTracer, safeDecision } from './genie-tracing.mjs';
+import { mealSuggestions } from './meal-suggestions.mjs';
 import { connectTwiggy, handleMcp } from './mcp.mjs';
-import { requestModel as providerRequest } from './model-provider.mjs';
+import { configuredModels, createProviderRouter, modelIdentity } from './model-routing.mjs';
 import { rememberModelExchange } from './model-context.mjs';
 import { openStore } from './store.mjs';
 
@@ -60,26 +61,20 @@ export async function startServer({
   evalEnabled = process.env.EVAL_TOKEN_ENABLED !== 'false',
   evalKey = process.env.EVAL_TOKEN_KEY,
   originAllowlist = (process.env.MCP_ALLOWED_ORIGINS ?? '').split(',').map(value => value.trim()).filter(Boolean),
-  model = {
-    key: process.env.GENIE_API_KEY, base: process.env.GENIE_API_BASE ?? 'https://api.openai.com/v1',
-    model: process.env.GENIE_MODEL ?? 'gpt-4.1-mini',
-    inputRate: process.env.GENIE_INPUT_USD_PER_MTOK ? Number(process.env.GENIE_INPUT_USD_PER_MTOK) : undefined,
-    outputRate: process.env.GENIE_OUTPUT_USD_PER_MTOK ? Number(process.env.GENIE_OUTPUT_USD_PER_MTOK) : undefined,
-  },
-  requestModel = providerRequest,
+  model,
+  models = model === undefined ? configuredModels() : model.key ? [model] : [],
+  requestModel,
   mcpFetch,
-  tracer = createGenieTracer({ model: model.model }),
+  tracer = createGenieTracer({ models: models.map(item => item.model) }),
   clock,
 } = {}) {
   const store = openStore(dbPath);
   const commerce = createCommerce(store, clock);
   const app = express();
   const busy = new Set();
-  const mode = model.key ? 'model' : 'rules';
-  let provider;
-  if (mode === 'model') {
-    try { provider = new URL(model.base).hostname; } catch { provider = 'openai-compatible'; }
-  }
+  const mode = models.length ? 'model' : 'rules';
+  const startInference = createProviderRouter(models, requestModel);
+  const metadata = models.length ? { mode, ...modelIdentity(models[0]) } : { mode };
   let baseURL;
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
@@ -150,6 +145,12 @@ export async function startServer({
   });
   app.get('/api/profile', authenticate, (req, res) => res.json(req.user.profile));
   app.put('/api/profile', authenticate, (req, res) => res.json(commerce.updateProfile(req.user, req.body)));
+  app.get('/api/genie/meal-suggestions', authenticate, (req, res) => {
+    res.json(mealSuggestions({
+      user: req.user, state: store.conversation(req.token) ?? {}, tools: commerce.tools,
+      now: clock?.now?.() ?? Date.now(),
+    }));
+  });
 
   const apiRoutes = [
     ['post', '/api/restaurants/search', 'search_restaurants'],
@@ -207,9 +208,10 @@ export async function startServer({
     busy.add(id);
     openEvents(res);
     const state = store.conversation(req.token) ?? {};
-    const metadata = mode === 'model' ? { mode, provider, model: model.model } : { mode };
-    sendEvent(res, 'mode', metadata);
     const turn = tracer?.startTurn({ mode });
+    const steps = [];
+    sendEvent(res, 'mode', { ...metadata, traceId: turn?.traceId });
+    const inference = startInference(turn);
     const disconnected = new AbortController();
     res.on('close', () => disconnected.abort());
     const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(35_000)]);
@@ -218,10 +220,16 @@ export async function startServer({
     try {
       client = await connectTwiggy(`${baseURL}/mcp`, req.token, { fetch: mcpFetch, signal });
       const emit = (event, data) => {
+        if (event === 'decision') {
+          const step = safeDecision(data);
+          if (step) steps.push(step);
+          return;
+        }
         if (event === 'usage' && data.error) status = 'error';
         sendEvent(res, event, data);
       };
       const call = async (name, args, { verify = false } = {}) => {
+        if (['add_to_cart', 'cancel_order', 'preview_order', 'place_order'].includes(name)) inference?.lock();
         const requestSignal = verify ? AbortSignal.timeout(3000) : signal;
         requestSignal.throwIfAborted();
         const traceId = crypto.randomUUID();
@@ -230,11 +238,13 @@ export async function startServer({
         emit('tool', { id: traceId, name, status: 'running' });
         try {
           const result = await client.call(name, args, { timeout: 6000, signal: requestSignal });
+          emit('decision', { code: 'called_' + name });
           span?.finish({ status: 'success' });
           emit('tool', { id: traceId, name, status: 'done', ms: Math.round(performance.now() - start) });
           if (name === 'add_to_cart' || name === 'view_cart') emit('cart', result);
           return result;
         } catch (error) {
+          emit('decision', { code: 'failed_' + name });
           span?.finish({ status: 'error' });
           const message = error instanceof CommerceError ? error.message : 'Twiggy could not complete that tool call.';
           emit('tool', { id: traceId, name, status: 'error', message });
@@ -242,10 +252,11 @@ export async function startServer({
         }
       };
       const { streamed, ...result } = await runGenie({
-        text, confirmationId, user: req.user, state, call, emit, model, requestModel, turn, signal,
+        text, confirmationId, user: req.user, state, call, emit, inference, signal,
       });
       if (mode === 'model') rememberModelExchange(state, req.user.profile, text, result);
       store.saveConversation(req.token, state);
+      emit('decision', { code: 'result_' + result.kind });
       if (!streamed) emit('text', { text: result.message });
       emit('result', { ...result, mode });
     } catch {
@@ -253,7 +264,8 @@ export async function startServer({
       console.error('Genie chat failure');
       sendEvent(res, 'error', { message: 'Genie could not reach Twiggy. Try again shortly.' });
     } finally {
-      turn?.finish({ status });
+      sendEvent(res, 'decisions', { steps });
+      turn?.finish({ status, steps });
       await client?.close().catch(console.error);
       busy.delete(id);
       res.end();

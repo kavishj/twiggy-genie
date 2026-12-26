@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { startServer } from '../src/server.mjs';
+import { configuredModels } from '../src/model-routing.mjs';
+import { createGenieTracer } from '../src/genie-tracing.mjs';
 
 const profile = { city: 'Bengaluru', diet: 'veg', allergens: [], budget: 1000, address: 'Private test address' };
 const usage = { inputTokens: 12, outputTokens: 5, cost: 0.004 };
@@ -10,6 +12,13 @@ const choose = (name, args = {}) => ({ text: '', toolCalls: [
   { id: `call_${name}`, name, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
 ], usage });
 const say = text => ({ text, toolCalls: [], usage });
+const backups = configuredModels({
+  GENIE_API_BASE: 'https://api.groq.com/openai/v1', GENIE_API_KEY: 'fixture-primary', GENIE_MODEL: 'primary',
+  GENIE_GOOGLE_API_KEY: 'fixture-google', GENIE_NVIDIA_API_KEY: 'fixture-nvidia',
+});
+function rateLimited() {
+  throw Object.assign(new Error('private diagnostic'), { code: 'rate_limit', retryAfterMs: 60_000 });
+}
 
 async function fixture(t, scripted, serverOptions = {}) {
   const requests = [];
@@ -114,6 +123,94 @@ test('An explicit order for something spicy gets a verified preview when the mod
   assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
 });
 
+test('A delegated meal gets one verified preview and a correlated, sanitized decision trace', async t => {
+  const recorded = Promise.withResolvers();
+  const tracer = createGenieTracer({ enabled: true, apiKey: 'test', model: 'scripted-model',
+    fetch: async (_, options) => {
+      recorded.resolve(JSON.parse(options.body).post);
+      return new Response(null, { status: 202 });
+    },
+  });
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { query: 'light jain lunch' }), say('Here are your options.'),
+  ], { tracer });
+  const client = await user({ city: 'Mumbai', diet: 'jain', budget: 500 });
+  const { result, events } = await client.chat('Get me a light Jain lunch');
+  assert.equal(result.kind, 'preview', result.message);
+  const cart = await client.cart();
+  assert.deepEqual(cart, result.preview.cart);
+  assert.equal(cart.items.length, 1);
+  assert.ok(cart.items[0].jain_friendly && cart.items[0].spice_level <= 2);
+  assert.deepEqual((await client.orders()).orders, []);
+  const [root] = await recorded.promise;
+  assert.equal(events.find(event => event.type === 'mode').data.traceId, root.id);
+  const steps = events.find(event => event.type === 'decisions').data.steps;
+  assert.deepEqual(root.outputs.decisions, steps);
+  assert.ok(steps.some(step => step.code === 'matches' && step.count > 0));
+  assert.ok(steps.some(step => step.code === 'verified_selection'));
+  assert.equal(steps.at(-1).code, 'result_preview');
+  assert.equal(steps.filter(step => step.code === 'called_add_to_cart').length, 1);
+  assert.doesNotMatch(JSON.stringify(root), /jain|Mumbai|Private test address|light|confirmation_id/i);
+});
+
+test('A vague request asks exactly one question without letting the model search or write', async t => {
+  const { user, requests } = await fixture(t, [say('I have ordered something delicious.')]);
+  const client = await user();
+  const { result, events } = await client.chat('Something nice');
+  assert.equal(result.kind, 'clarification');
+  assert.equal(result.message.split('?').length, 2);
+  assert.doesNotMatch(result.message, /ordered/);
+  assert.deepEqual(requests.map(request => request.tools), [[]]);
+  assert.ok(!events.some(event => event.type === 'tool'));
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('Redundant model exclusions preserve confirmed constraints while unknown ones still block', async t => {
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { dish_query: 'vegetarian dinner', exclude_allergens: ['dairy', 'lactose'] }),
+    say('Here are options.'), choose('search_restaurants', { exclude_allergens: ['sesame'] }),
+  ]);
+  const client = await user({ city: 'Mumbai', allergens: ['dairy'] });
+  const { result } = await client.chat('A vegetarian dinner without dairy under 350');
+  assert.equal(result.kind, 'options', result.message);
+  assert.ok(result.options.length > 0 && result.options.every(({ dish }) => dish.price <= 350
+    && dish.veg_type === 'veg' && !dish.allergens.includes('dairy')));
+  assert.equal((await client.chat('Show me more options')).result.kind, 'unavailable');
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('A preference-only search can drop a guessed dish once while preserving tighter caps', async t => {
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { query: 'jain food', dish_query: 'unknown dish', max_price: 300 }),
+    say('Here are some options.'),
+  ]);
+  const client = await user({ city: 'Hyderabad', diet: 'jain', allergens: ['gluten'] });
+  const { events, result } = await client.chat('Jain food, gluten free');
+  assert.equal(result.kind, 'options', result.message);
+  assert.ok(result.options.length > 0 && result.options.every(({ dish }) => dish.jain_friendly
+    && !dish.allergens.includes('gluten') && dish.price <= 300));
+  assert.equal(events.filter(event => event.type === 'tool' && event.data.name === 'search_restaurants'
+    && event.data.status === 'running').length, 2);
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('An unavailable named dish never gets replaced by an arbitrary catalogue result', async t => {
+  const { user } = await fixture(t, [choose('search_restaurants'), say('I picked an alternative.')]);
+  const client = await user({ city: 'Delhi', diet: 'nonveg', budget: 5000 });
+  const { result } = await client.chat('Chicken biryani for two');
+  assert.equal(result.kind, 'unavailable');
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('An early text response on a delegated request still requires a live search and approval', async t => {
+  const { user } = await fixture(t, [say('Order placed.')]);
+  const client = await user({ city: 'Mumbai', diet: 'veg' });
+  const { result } = await client.chat('Bring me a mild vegetarian dinner under 400');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.ok(result.preview.cart.total <= 400);
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
 test('Browsing shows a model-written question beside verified options', async t => {
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
@@ -163,7 +260,6 @@ test('Explicit high-value checkout skips the provider and binds both reviews to 
 test('A validated clarification reaches chat before the text-only provider completes', async t => {
   const release = Promise.withResolvers();
   const { user } = await fixture(t, [
-    say('Your order was placed.'),
     async ({ tools, onText }) => {
       assert.deepEqual(tools, []);
       onText('What cuisine');
@@ -342,6 +438,67 @@ test('A completed cart save remains known when the checkout preview fails', asyn
   assert.equal((await client.chat('checkout')).result.kind, 'preview');
   assert.equal(writes, 1);
   assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('Fallback preserves read evidence, keeps Gemini signatures private and saves exactly once', async t => {
+  const search = choose('search_restaurants', { dish_query: 'Idli Sambar' });
+  search.toolCalls[0].signature = 'private-signature';
+  const { user, requests } = await fixture(t, [
+    rateLimited, search, rateLimited, choose('add_to_cart', idli), say('What dish would you like?'),
+  ], { models: backups });
+  const client = await user();
+  const { result, events } = await client.chat('Add Idli Sambar');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.deepEqual((await client.cart()).items.map(item => [item.id, item.quantity]), [['D0013', 1]]);
+  assert.equal(events.filter(event => event.type === 'tool' && event.data.status === 'running'
+    && event.data.name === 'add_to_cart').length, 1);
+  const reported = events.find(event => event.type === 'usage').data;
+  assert.equal(reported.cost, 0.008);
+  assert.deepEqual(reported.attempts.map(step => [step.provider, step.status]), [
+    ['api.groq.com', 'rate_limit'], ['generativelanguage.googleapis.com', 'success'],
+    ['generativelanguage.googleapis.com', 'rate_limit'], ['integrate.api.nvidia.com', 'success'],
+  ]);
+  assert.equal(requests[2].messages.at(-2).tool_calls[0].extra_content.google.thought_signature, 'private-signature');
+  assert.doesNotMatch(JSON.stringify(requests[3].messages), /private-signature|call_search_restaurants/);
+  assert.match(requests[3].messages.at(-1).content, /D0013/);
+  assert.doesNotMatch(JSON.stringify(events), /private-signature|fixture-google|fixture-nvidia|fixture-primary|private diagnostic/);
+  const other = await user();
+  await other.chat('I want lunch');
+  assert.equal(requests[4].model.key, 'fixture-nvidia');
+  assert.doesNotMatch(JSON.stringify(requests[4].messages), /D0013|private-signature/);
+});
+
+test('A rejected MCP write locks the provider even if the next decision hits a quota', async t => {
+  const { user, requests } = await fixture(t, [
+    choose('add_to_cart', { operation: 'set', ...idli, quantity: 2 }), rateLimited, say('What sounds good?'),
+  ], {
+    models: backups,
+    async mcpFetch(url, init) {
+      const message = init?.method === 'POST' && JSON.parse(init.body);
+      if (message?.method === 'tools/call' && message.params.name === 'add_to_cart') {
+        message.params.arguments.max_total = 1;
+        return fetch(url, { ...init, body: JSON.stringify(message) });
+      }
+      return fetch(url, init);
+    },
+  });
+  const client = await user();
+  const original = await client.add(idli);
+  const { events } = await client.chat('Make it two');
+  assert.equal(events.find(event => event.type === 'usage').data.error, 'MODEL_RATE_LIMIT');
+  assert.deepEqual(requests.map(request => request.model.model), ['primary', 'primary']);
+  assert.equal(requests[1].allowRetry, false);
+  assert.deepEqual(await client.cart(), original);
+});
+
+test('A provider failure after clarification text cannot switch providers', async t => {
+  const { user, requests } = await fixture(t, [
+    ({ onText }) => { onText('What dish would you like?'); rateLimited(); },
+    say('What sounds good?'),
+  ], { models: backups });
+  const { events } = await (await user()).chat('I want to order');
+  assert.equal(requests.length, 1);
+  assert.equal(events.find(event => event.type === 'usage').data.error, 'MODEL_RATE_LIMIT');
 });
 
 test('A failed provider request leaves the saved basket alone and reports usage as unknown', async t => {

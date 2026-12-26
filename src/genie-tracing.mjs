@@ -1,9 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { toolContracts } from './contracts.mjs';
 
-const traceStatuses = new Set(['success', 'error', 'timeout', 'aborted']);
+const traceStatuses = new Set(['success', 'error', 'timeout', 'aborted', 'rate_limit', 'temporary_http',
+  'http_error', 'invalid_stream', 'incomplete_stream']);
 const ignoredSpan = { finish() {} };
 const ignoredTurn = { startSpan: () => ignoredSpan, finish() {} };
+
+// Only fixed decisions and counts may cross into traces. Never accept free-form reasons.
+const decisions = new Set([
+  'clarify_first', 'browse', 'choose_for_user', 'specific_order', 'cart_edit', 'checkout', 'lookup',
+  'model_text', 'normalized_search', 'corrected_model_filter', 'required_search', 'retry_search', 'search_filters', 'matches',
+  'verified_selection', 'no_matches', 'need_selection', 'guard_rejected', 'invalid_decision',
+  'provider_limit', 'provider_failure', 'write_uncertain',
+  ...Object.keys(toolContracts).flatMap(name => ['model_', 'called_', 'failed_'].map(prefix => prefix + name)),
+  ...['preview', 'high_value', 'placed', 'cart', 'options', 'clarification', 'declined', 'unavailable',
+    'tracking', 'cancelled'].map(kind => 'result_' + kind),
+]);
+
+const filterNames = new Set(['query', 'dish_query', 'cuisine', 'max_total', 'max_price', 'min_rating',
+  'max_eta_minutes', 'min_spice_level', 'max_spice_level', 'diet', 'exclude_allergens', 'restaurant_id']);
+const safeFilters = keys => Array.isArray(keys) ? [...filterNames].filter(key => keys.includes(key)) : [];
+
+export function safeDecision(step) {
+  if (!decisions.has(step?.code)) return;
+  if (step.code === 'search_filters' || step.code === 'retry_search') {
+    return { code: step.code, proposed: safeFilters(step.proposed), applied: safeFilters(step.applied) };
+  }
+  if (step.code === 'matches' && Number.isSafeInteger(step.count) && step.count >= 0) {
+    return { code: step.code, count: step.count };
+  }
+  return { code: step.code };
+}
 
 function createRun({ name, type, project, metadata = {}, order = 1, parent }) {
   const id = randomUUID();
@@ -52,6 +79,7 @@ export function createGenieTracer({
   project = process.env.LANGSMITH_PROJECT || 'default',
   workspaceId = process.env.LANGSMITH_WORKSPACE_ID,
   model = process.env.GENIE_MODEL ?? 'gpt-4.1-mini',
+  models = [model],
   fetch: send = globalThis.fetch,
 } = {}) {
   if ((enabled !== true && enabled !== 'true') || !apiKey) return { startTurn: () => ignoredTurn };
@@ -70,8 +98,9 @@ export function createGenieTracer({
         signal: AbortSignal.timeout(5000),
       });
       await response.body?.cancel();
+      if (!response.ok) console.warn('LangSmith trace delivery rejected', response.status);
     } catch {
-      // Trace delivery is best effort. Error messages may contain private data.
+      console.warn('LangSmith trace delivery failed');
     }
   }
 
@@ -83,12 +112,13 @@ export function createGenieTracer({
       });
       const runs = [root];
       return {
+        traceId: root.id,
         startSpan({ type, name }) {
           if (root.end_time) return ignoredSpan;
           if (type !== 'llm' && !(type === 'tool' && typeof name === 'string' && Object.hasOwn(toolContracts, name))) {
             return ignoredSpan;
           }
-          const modelName = type === 'llm' && typeof model === 'string' && model && name === model ? model : undefined;
+          const modelName = type === 'llm' && typeof name === 'string' && models.includes(name) ? name : undefined;
           const run = createRun({
             name: type === 'llm' ? modelName ?? 'model' : name,
             type, project, parent: root, order: runs.length + 1,
@@ -101,8 +131,10 @@ export function createGenieTracer({
             },
           };
         },
-        finish({ status }) {
+        finish({ status, steps = [] }) {
           if (root.end_time) return;
+          const safe = steps.map(safeDecision).filter(Boolean);
+          if (safe.length) root.outputs.decisions = safe;
           for (const run of runs.slice(1)) {
             if (!run.end_time) finishRun(run, 'aborted');
           }

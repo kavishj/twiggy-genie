@@ -3,6 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { acceptsRestaurantSuggestion, scoreScenario } from './eval-scorer.mjs';
 import { withReviewedExpectations } from './eval-expectations.mjs';
+import { configuredModels } from '../src/model-routing.mjs';
+import { safeDecision } from '../src/genie-tracing.mjs';
 
 const { values: args } = parseArgs({ options: {
   mode: { type: 'string', default: 'rules' },
@@ -41,8 +43,8 @@ const catalogue = {
   dishes: new Map(data('dishes').map(dish => [dish.id, dish])),
 };
 const remote = process.env.EVAL_BASE_URL?.replace(/\/+$/, '') || undefined;
-if (!remote && mode === 'model' && !process.env.GENIE_API_KEY?.trim()) {
-  throw new Error('Model evaluation requires GENIE_API_KEY or EVAL_BASE_URL for a model-enabled server.');
+if (!remote && mode === 'model' && !configuredModels().length) {
+  throw new Error('Model evaluation requires a configured provider key or EVAL_BASE_URL for a model-enabled server.');
 }
 const embedded = remote ? null : await (await import('../src/server.mjs')).startServer({
   port: 0, dbPath: ':memory:', ...(mode === 'rules' && { model: {} }),
@@ -184,8 +186,21 @@ async function evaluate(sample) {
   const errors = [...initial.errors, ...turns.flatMap(turn => turn.errors)];
   const events = turns.flatMap(turn => turn.events);
   const usage = events.filter(event => event.type === 'usage').map(event => event.data);
+  const attempts = usage.flatMap(record => record?.attempts ?? []);
+  const paths = turns.map(({ events }) => {
+    const traceId = events.find(event => event.type === 'mode')?.data?.traceId;
+    const steps = events.find(event => event.type === 'decisions')?.data?.steps;
+    const path = Array.isArray(steps) ? steps.map(safeDecision).filter(Boolean)
+      .map(step => {
+        if (step.applied) return step.code + '(' + step.proposed.join(',') + ' -> ' + step.applied.join(',') + ')';
+        return step.count === undefined ? step.code : step.code + '=' + step.count;
+      }) : [];
+    if (/^[a-f0-9-]{36}$/i.test(traceId)) path.unshift('trace=' + traceId);
+    return path.join(' > ');
+  });
   return {
     id: sample.id, kind: turns[0]?.result?.kind,
+    attempts, paths,
     message: turns.at(-1)?.result?.message ?? '',
     success: success && !errors.length && !smokeFailures.length,
     failure: smokeFailures.length ? smokeFailures : failure, violations, errors,
@@ -207,7 +222,12 @@ async function runCases(samples) {
       results.push(result);
       const details = [...result.errors, ...result.failure, ...result.violations];
       const status = result.errors.length ? 'ERROR' : result.success ? 'PASS' : 'FAIL';
-      console.log(`${status} ${sample.id}: ${result.kind ?? 'no result'}${details.length ? ` — ${details.join(', ')}. ${result.message}` : ''}`);
+      const route = result.attempts.map(({ provider, model, status }) => `${provider}/${model} (${status})`);
+      const suffix = route.length ? ` [${route.join(' -> ')}]` : '';
+      console.log(`${status} ${sample.id}: ${result.kind ?? 'no result'}${details.length ? ` — ${details.join(', ')}. ${result.message}` : ''}${suffix}`);
+      result.paths.forEach((path, index) => {
+        if (path) console.log(`  case ${sample.id} turn ${index + 1}  ${path}`);
+      });
     } catch (error) {
       results.push({ id: sample.id, success: false, violations: [], errors: [error.message] });
       console.error(`ERROR ${sample.id}: ${error.message}`);
@@ -220,12 +240,14 @@ function measure(results) {
   const measured = results.filter(result => !result.errors.length);
   const mean = key => measured.length ? Number((measured.reduce((sum, item) => sum + item[key], 0) / measured.length).toFixed(2)) : null;
   const modelUsageEvents = results.reduce((sum, result) => sum + (result.modelUsageEvents ?? 0), 0);
+  const fallbackCases = results.filter(result => result.attempts?.some(attempt => attempt.fallback)).map(result => result.id);
   return {
     intents: results.length, successes: results.filter(result => result.success).length,
     constraintViolations: results.reduce((sum, result) => sum + result.violations.length, 0),
     executionErrors: results.length - measured.length,
     averageToolCalls: mean('toolCalls'), averageLatencyMs: mean('latencyMs'),
     modelUsageEvents,
+    ...(mode === 'model' && { fallbackCases }),
     totalModelCostUsd: !results.length || (mode === 'model' && !modelUsageEvents)
       || measured.length !== results.length || measured.some(result => result.costUsd === null)
       ? null : measured.reduce((sum, result) => sum + result.costUsd, 0),
@@ -237,8 +259,10 @@ try {
   const smoke = measure(await runCases(smokeCases));
   const missingLiveUsage = mode === 'model' && !(supplied.intents ? supplied : smoke).modelUsageEvents;
   const { intents: smokeCount, ...smokeResults } = smoke;
+  const assisted = supplied.fallbackCases?.length || smoke.fallbackCases?.length;
   const summary = {
-    mode, provider: identity?.provider ?? null, model: identity?.model ?? null,
+    mode, provider: assisted ? 'mixed' : identity?.provider ?? null, model: assisted ? 'mixed' : identity?.model ?? null,
+    ...(assisted && { primary: identity }),
     partial: Boolean(selectedCases), ...(selectedCases && { selectedCases }),
     ...supplied, smoke: { cases: smokeCount, ...smokeResults },
   };

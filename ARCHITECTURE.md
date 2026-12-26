@@ -4,7 +4,10 @@
 flowchart LR
     Browser -->|Chat SSE| Genie
     Genie -->|Streamable HTTP| MCP
-    Genie -->|Conversation context and tools| Provider[Model provider]
+    Genie -->|Context and eligible tools| Router[Provider router]
+    Router -->|First configured| Primary[OpenAI-compatible primary]
+    Router -->|Optional| Google[Google Gemini]
+    Router -->|Optional| NVIDIA[NVIDIA NIM]
     Genie -.->|Optional metadata| LangSmith
     External[External MCP client] -->|Bearer token| MCP
     MCP --> Commerce
@@ -41,6 +44,10 @@ When Genie needs an item, quantity or replacement before editing a cart, it keep
 
 Genie resolves stated allergies before searching or changing the cart. It asks one question when the allergen is missing or the catalogue cannot verify it. Recognized allergens apply for the chat session and are included in cart writes. Checkout evaluates them alongside saved cart and profile restrictions, including when the user mentions an allergy after an item has already been added.
 
+[Request interpretation](src/ordering-request.mjs) resolves pending selections, browsing, checkout, and whether the customer delegated a meal choice. A vague request uses one text-only clarification with a validated question or a server fallback. The request goal travels with the model context. Only explicit delegation with understood constraints allows automatic selection after an early model stop.
+
+[Catalogue lookup](src/model-catalogue.mjs) computes the per-item budget from the retained cart, reconciles filters and keeps the verified candidates. A preference-only query can drop model-suggested text filters once after no matches. Structured constraints remain in force. Unknown exclusions still block the request. Named dishes and restaurants stay bound to the request. The terminal decision offers choices when customer selection is needed and previews only a saved cart.
+
 Genie uses the rules interpreter in a keyless setup. In model mode, [the model loop](src/model-turn.mjs) offers only the tools eligible for the request and accepts one typed tool decision per step, up to seven steps. It rejects a batch or an invalid decision before executing any call from that response. [Genie’s MCP orchestration](src/model-genie.mjs) checks the requested action, dish, restaurant and cart revision. The server resolves quantities from the request, with one portion as the default for adds. New adds need a live catalogue match or an explicit selection of a previously displayed option. Proposed writes use the same commerce validation as direct MCP writes. Checkout tools belong to the server.
 
 [The context module](src/model-context.mjs) keeps up to four recent user and server reply pairs for the login session, including checkout turns. It masks the saved delivery address in chat text and keeps the latest request and contextual facts outside the system instructions. Each model request carries at most three recent tool exchanges, kept as complete call and result pairs. Pending clarifications, offer selections, and cart restrictions remain server state. They continue to apply even when older tool exchanges leave the model transcript.
@@ -49,9 +56,15 @@ Output checks run before rendering. Genie constructs options from tool results t
 
 Genie creates a checkout preview on request or after a cart edit. It renders the actual basket and waits for explicit approval. The server owns preview IDs, high-total acknowledgement and placement. It binds approval to the current review and can place a confirmed order without a model call. The browser receives tool activity, cart updates and authoritative checkout results over SSE.
 
-The provider adapter retries a request rejected with HTTP 429 once when the provider gives a short `Retry-After` and the turn is still active. The retry happens before any output or tool call is received. If provider recovery fails, Genie ends the turn. If a write response is lost, Genie reads persisted state before reporting the outcome. If the cart save succeeded and preview creation fails, Genie shows the saved cart and asks the user to start a fresh checkout. The eval checks the `mode` event for every turn and aggregates `usage` events across the conversation. A deterministic approval turn can have a model-mode label with no model usage.
+### Provider routing
 
-LangSmith tracing is an optional, best-effort export of a turn span and its model and MCP child spans. It records allowlisted identifiers, timing, outcome categories and available usage. Chat text, profile fields, tool payloads, addresses, allergens, bearer tokens and confirmation IDs are excluded.
+`model-routing.mjs` owns the ordered provider list and process-local cooldowns. Each turn starts at the first available provider and moves forward on explicit HTTP 429, 502, 503 or 504 rejections. The router respects Retry-After, defaulting to 30 seconds for quota errors and five seconds for gateway or availability errors. The last provider may retry a 429 once for a short wait. Each decision shares one 12-second deadline across providers. Aborts, malformed replies, interrupted streams and authentication errors stop inference.
+
+`model-provider.mjs` adapts streaming Chat Completions. `model-context.mjs` pairs calls with results and returns [Gemini tool signatures](https://ai.google.dev/gemini-api/docs/openai) only to the issuing provider within that turn. On a switch the next model receives bounded prior tool results as data. Foreign tool IDs and signatures stay out of its context. The router never replays an MCP operation. The server locks routing before a cart write, preview, placement or cancellation, even when MCP rejects the attempt. A streamed clarification also prevents fallback.
+
+If a write response is lost, Genie reads persisted state before reporting the outcome. If the cart save succeeded and preview creation fails, Genie shows the saved cart and asks the user to start a fresh checkout. The eval checks the `mode` event for every turn and aggregates `usage` events across the conversation. A deterministic approval turn can have a model-mode label with no model usage. The mode event identifies the configured primary. Usage events include provider and model names and attempt outcomes. The eval marks cases with backup attempts and labels the run mixed.
+
+LangSmith tracing is an optional, best-effort export of a turn span and its model and MCP child spans. It records allowlisted identifiers, timing, outcome categories and available usage. Chat text, profile fields, tool payloads, addresses, allergens, bearer tokens and confirmation IDs are excluded. The chat mode event carries the LangSmith root ID when enabled. The final decisions event shares the same allowlisted steps as the root output, so the eval associates turns with traces and retains the observable path even with tracing disabled. Filter names and result counts help distinguish empty searches from an early stop. Delivery failures log a generic warning with HTTP status when available.
 
 ## REST surface
 
