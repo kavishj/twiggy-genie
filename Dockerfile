@@ -9,5 +9,4 @@ COPY public/ public/
 COPY data/twiggy_genie_v1/*.json data/twiggy_genie_v1/
 USER node
 EXPOSE 3000
-VOLUME ["/var/lib/twiggy"]
 CMD ["node", "--import", "./docker/prepare-volume.mjs", "src/server.mjs"]
