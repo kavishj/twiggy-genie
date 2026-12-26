@@ -35,11 +35,8 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
   }
 
   async function preview(excluded = state.allergens ?? [], expectedRevision) {
-    const result = await call('preview_order', { exclude_allergens: excluded });
+    const result = await call('preview_order', blank({ exclude_allergens: excluded, expected_revision: expectedRevision }));
     const { cart, requires_additional_confirmation: extra } = result;
-    if (expectedRevision !== undefined && cart.revision !== expectedRevision) {
-      throw new CommerceError('CART_CHANGED', cartChangedQuestion);
-    }
     state.preview = result;
     const summary = `${cartLine(cart)} from ${cart.restaurant.name}. Total ${rupees(cart.total)}. Estimated delivery in ${cart.eta_minutes} min to ${cart.address}.`;
     return extra
@@ -95,7 +92,7 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     }
 
     let intent = parseIntent(text);
-    if (model?.key && intent.action !== 'decline') {
+    if (intent.action !== 'decline') {
       const ingredients = readIngredientExclusions(text);
       if (ingredients) {
         const allergy = intent.allergy;

@@ -74,8 +74,9 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
   }
   function filteredMenu(user, restaurant, input) {
     const limits = effectiveLimits(user.profile, combineLimits({}, input));
-    if (unverifiableAllergen(limits)) return [];
-    const cap = tighterCap(input.max_price, input.max_total) ?? Infinity;
+    if (unverifiableAllergen(limits) || !matches(restaurant.cuisine, input.cuisine)
+      || restaurant.rating < (input.min_rating ?? 0)) return [];
+    const cap = tighterCap(input.max_price, limits.max_total);
     return menus.get(restaurant.id)
       .filter(dish => !dishViolation(dish, limits)
         && dish.price <= cap && matches(dish.name, input.dish_query ?? input.query)
@@ -144,6 +145,8 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
   }
   function checkedCart(user, input) {
     const cart = view(user);
+    requireThat(input?.expected_revision === undefined || cart.revision === input.expected_revision,
+      'CART_CHANGED', 'Review the current cart before preparing an order preview.', 409);
     requireThat(cart.items.length, 'EMPTY_CART', 'Your cart is empty.');
     validate(user, input ? { ...cart, limits: combineLimits(cart.limits, input) } : cart);
     return cart;

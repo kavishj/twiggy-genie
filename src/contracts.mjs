@@ -16,7 +16,9 @@ export const allergenPatterns = {
 export function canonicalAllergen(value) {
   const code = value.trim().toLowerCase();
   if (/^nuts?$/.test(code)) return ['peanut', 'tree_nut'];
-  return [Object.keys(allergenPatterns).find(key => new RegExp(allergenPatterns[key]).test(code)) ?? code];
+  const match = Object.entries(allergenPatterns).find(([, pattern]) =>
+    new RegExp(`^(?:${pattern})(?: (?:oil|products?|sauce))?$`).test(code));
+  return [match?.[0] ?? code];
 }
 export function canonicalAllergens(values) {
   return [...new Set(values.flatMap(canonicalAllergen))].sort();
@@ -103,7 +105,8 @@ export const toolContracts = {
   },
   preview_order: {
     description: 'Preview the exact cart and return a five-minute confirmation_id. Show the preview and wait for explicit approval before calling place_order. If requires_additional_confirmation is true, obtain explicit approval of the high total, call preview_order with acknowledge_confirmation_id, show the new preview and wait for final approval.',
-    input: z.object({ acknowledge_confirmation_id: short.optional(), exclude_allergens: list.optional() }),
+    input: z.object({ acknowledge_confirmation_id: short.optional(), exclude_allergens: list.optional(),
+      expected_revision: short.optional() }),
     output: z.object({
       confirmation_id: short, expires_at: z.string(), requires_additional_confirmation: z.boolean(), cart,
     }),

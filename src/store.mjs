@@ -22,6 +22,9 @@ export function openStore(filename) {
     CREATE TABLE IF NOT EXISTS sessions (
       hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), expires INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS google_identities (
+      subject TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE REFERENCES users(id)
+    );
     CREATE TABLE IF NOT EXISTS carts (user_id TEXT PRIMARY KEY REFERENCES users(id), data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS confirmations (
       id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id), revision TEXT NOT NULL,
@@ -44,6 +47,20 @@ export function openStore(filename) {
     userId, JSON.stringify(value));
   return {
     close: () => db.close(),
+    googleUser(subject) {
+      const row = get('SELECT users.id, users.profile FROM google_identities JOIN users ON users.id = google_identities.user_id WHERE google_identities.subject = ?', subject);
+      return row && { id: row.id, profile: JSON.parse(row.profile) };
+    },
+    createGoogleUser(subject) {
+      const existing = this.googleUser(subject);
+      if (existing) return existing;
+      return this.transaction(() => {
+        const user = { id: randomUUID(), profile: normalizeProfile({ city: 'Bengaluru', diet: 'veg', allergens: [], budget: 500 }) };
+        run('INSERT INTO users VALUES (?,?,?,?)', user.id, null, null, JSON.stringify(user.profile));
+        run('INSERT INTO google_identities VALUES (?,?)', subject, user.id);
+        return user;
+      });
+    },
     transaction(work) {
       db.exec('BEGIN IMMEDIATE');
       try {

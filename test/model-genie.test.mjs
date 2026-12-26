@@ -96,6 +96,24 @@ test('Genie uses native model decisions and previews the basket saved through MC
   assert.deepEqual((await client.orders()).orders.map(order => order.order_id), [approved.result.order.order_id]);
 });
 
+test('An explicit order for something spicy gets a verified preview when the model stops after search', async t => {
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { query: 'spicy', max_eta_minutes: 30, max_price: 300, min_spice_level: 3 }),
+    say('I couldn’t find anything to add.'),
+  ]);
+  const client = await user({ allergens: ['peanut'] });
+  const { result } = await client.chat('order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian');
+  assert.equal(result.kind, 'preview', result.message);
+  const { cart } = result.preview;
+  assert.equal(cart.items.length, 1);
+  assert.ok(cart.items[0].spice_level >= 4);
+  assert.equal(cart.items[0].veg_type, 'veg');
+  assert.ok(!cart.items[0].allergens.includes('peanut'));
+  assert.ok(cart.total <= 300 && cart.eta_minutes <= 30);
+  assert.deepEqual((await client.orders()).orders, []);
+  assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
+});
+
 test('Browsing shows a model-written question beside verified options', async t => {
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
@@ -110,6 +128,17 @@ test('Browsing shows a model-written question beside verified options', async t 
   assert.doesNotMatch(result.message, /was placed/i);
   assert.deepEqual((await client.cart()).items, []);
   assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('Browsing with an exhausted basket budget does not show more dishes', async t => {
+  const { user } = await fixture(t, [choose('search_restaurants', { dish_query: 'Idli Sambar' })]);
+  const client = await user();
+  const basket = await client.add(idli);
+  const { result } = await client.chat(`Show me more Idli Sambar options under ₹${basket.total}.`);
+  assert.equal(result.kind, 'unavailable');
+  assert.match(result.message, /budget/i);
+  assert.equal(result.options, undefined);
+  assert.deepEqual(await client.cart(), basket);
 });
 
 test('Explicit high-value checkout skips the provider and binds both reviews to the cart', async t => {
@@ -262,6 +291,59 @@ test('A clear quantity edit uses the verified cart item and preserves its limits
   assert.deepEqual(await client.cart(), result.preview.cart);
 });
 
+test('Genie rejects a multi-tool decision before making an MCP call for it', async t => {
+  const search = choose('search_restaurants', { dish_query: 'Idli Sambar' });
+  const add = choose('add_to_cart', idli);
+  const { user } = await fixture(t, [search, { ...add, toolCalls: [...add.toolCalls, ...search.toolCalls] }]);
+  const client = await user();
+  const { result, events } = await client.chat('Add Idli Sambar');
+  assert.equal(result.kind, 'unavailable');
+  assert.equal(events.find(event => event.type === 'usage')?.data.error, 'INVALID_MODEL_RESPONSE');
+  assert.deepEqual(events.filter(event => event.type === 'tool' && event.data.status === 'running').map(event => event.data.name),
+    ['view_cart', 'search_restaurants']);
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('An add uses the customer quantity even if the model proposes more portions', async t => {
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { dish_query: 'Idli Sambar' }),
+    choose('add_to_cart', { ...idli, quantity: 5 }),
+  ]);
+  const client = await user();
+  const { result } = await client.chat('Add Idli Sambar');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.equal(result.preview.cart.items[0].quantity, 1);
+});
+
+test('A completed cart save remains known when the checkout preview fails', async t => {
+  let writes = 0;
+  let blockPreview = true;
+  const { user } = await fixture(t, [
+    choose('search_restaurants', { dish_query: 'Idli Sambar' }),
+    choose('add_to_cart', idli),
+  ], {
+    async mcpFetch(url, init) {
+      const message = init?.method === 'POST' ? JSON.parse(init.body) : null;
+      if (message?.method === 'tools/call') {
+        if (message.params.name === 'add_to_cart') writes += 1;
+        if (blockPreview && message.params.name === 'preview_order') throw new Error('simulated preview failure');
+      }
+      return fetch(url, init);
+    },
+  });
+  const client = await user();
+  const { result, events } = await client.chat('Add Idli Sambar');
+  assert.equal(result.kind, 'cart');
+  assert.match(result.message, /saved with 1 × Idli Sambar/);
+  assert.deepEqual(result.cart, await client.cart());
+  assert.equal(events.find(event => event.type === 'usage')?.data.error, 'PREVIEW_FAILED');
+  assert.equal((await client.chat('yes')).result.kind, 'unavailable');
+  blockPreview = false;
+  assert.equal((await client.chat('checkout')).result.kind, 'preview');
+  assert.equal(writes, 1);
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
 test('A failed provider request leaves the saved basket alone and reports usage as unknown', async t => {
   const { user, requests } = await fixture(t, [() => { throw new Error('private provider diagnostic'); }]);
   const client = await user();
@@ -394,7 +476,7 @@ test('Disconnecting during the cart read for an offered selection prevents the w
   assert.deepEqual((await client.cart()).items, []);
 });
 
-test('Chat rating minimum applies to search, menus, and previously offered dishes', async t => {
+test('An independent add requires a live lookup and enforces rating filters', async t => {
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
     say('Which of these would you like?'),
@@ -413,9 +495,39 @@ test('Chat rating minimum applies to search, menus, and previously offered dishe
   assert.equal((await client.chat('Show me Idli Sambar')).result.kind, 'options');
   const { events, result } = await client.chat('Add Idli Sambar, 4.8 stars or higher');
   assert.equal(result.kind, 'unavailable');
-  assert.match(result.message, /rated below/i);
+  assert.match(result.message, /live menu/i);
   assert.ok(!events.some(event => event.type === 'tool' && event.data.name === 'add_to_cart'));
   assert.deepEqual((await client.cart()).items, []);
+});
+
+test('Provider context keeps recent tool exchanges paired and remembers a redacted checkout', async t => {
+  const steps = Array.from({ length: 4 }, () => choose('search_restaurants', { dish_query: 'Idli Sambar' }));
+  const { user } = await fixture(t, [
+    ...steps,
+    ({ messages }) => {
+      assert.equal(messages.filter(message => message.role === 'system').length, 1);
+      assert.match(messages[0].content, /latest user message/);
+      const exchanges = messages.slice(-6);
+      for (let index = 0; index < exchanges.length; index += 2) {
+        assert.equal(exchanges[index].role, 'assistant');
+        assert.equal(exchanges[index + 1].role, 'tool');
+        assert.equal(exchanges[index].tool_calls[0].id, exchanges[index + 1].tool_call_id);
+      }
+      assert.equal(messages.at(-7).role, 'user');
+      assert.equal(messages.filter(message => message.role === 'tool').length, 3);
+      const history = JSON.stringify(messages);
+      assert.match(history, /Place this order\?/);
+      assert.match(history, /Order placed with/);
+      assert.doesNotMatch(history, /private test address/i);
+      return say('Which of these would you like?');
+    },
+  ]);
+  const client = await user();
+  await client.add(idli);
+  const { result } = await client.chat('Checkout to PRIVATE TEST ADDRESS');
+  assert.equal(result.kind, 'preview');
+  assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
+  assert.equal((await client.chat('Show me Idli Sambar')).result.kind, 'options');
 });
 
 test('Browsing preserves a pending order question and its constraints through a refinement', async t => {

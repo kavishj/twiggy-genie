@@ -1,3 +1,5 @@
+import { setTimeout as delay } from 'node:timers/promises';
+
 class ModelProviderError extends Error {
   constructor(code, message) {
     super(message);
@@ -134,14 +136,23 @@ export async function requestModel({ model, messages, tools = [], signal, onText
   const requestSignal = signal ?? AbortSignal.timeout(8000);
   const hasTools = tools.length > 0;
   try {
-    const response = await fetch(`${model.base.replace(/\/+$/, '')}/chat/completions`, {
+    const url = `${model.base.replace(/\/+$/, '')}/chat/completions`;
+    const options = {
       method: 'POST', signal: requestSignal, redirect: 'error',
       headers: { Authorization: `Bearer ${model.key}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
       body: JSON.stringify({
-        model: model.model, messages, ...(hasTools && { tools }),
+        model: model.model, messages, ...(hasTools && { tools, parallel_tool_calls: false }),
         stream: true, stream_options: { include_usage: true },
       }),
-    });
+    };
+    let response = await fetch(url, options);
+    const retryAfter = response.headers.get('retry-after')?.trim();
+    if (response.status === 429 && /^[0-6]$/.test(retryAfter ?? '')) {
+      await response.body?.cancel();
+      // An explicit rejection can be retried once before any model output or tool action.
+      await delay(Number(retryAfter) * 1000 + 250, undefined, { signal: requestSignal });
+      response = await fetch(url, options);
+    }
     if (!response.ok) {
       await response.body?.cancel();
       if (response.status === 429) throw new ModelProviderError('rate_limit', 'Model provider rate limit reached.');

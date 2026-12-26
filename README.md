@@ -15,17 +15,25 @@ Open [Genie](http://127.0.0.1:3000), create an account and enter your delivery p
 
 SQLite stores accounts, sessions, carts, previews and orders in `.local/twiggy.sqlite`. Set `TWIGGY_DB` to change the path. Add coordinates in the profile when known. Without coordinates, delivery estimates use the selected city's centre.
 
+## Sign in with Google
+
+Google sign-in is optional. Set `GOOGLE_CLIENT_ID` to a Google OAuth **Web application** client ID and register the exact browser origin you use for Twiggy in [Google Cloud](https://console.cloud.google.com/auth/clients), including the scheme and port. Restart the app after changing the configuration. The server verifies the Google ID token and maps its stable account ID to a Twiggy user. New Google users start with a default delivery profile and can set their own preferences after sign-in. Existing email/password accounts stay separate. Both sign-in paths use Twiggy bearer sessions to authorize REST and MCP calls. [Google server verification guide](https://developers.google.com/identity/gsi/web/guides/verify-google-id-token)
+
 ## Configure model mode
 
-Genie uses its built-in rules when `GENIE_API_KEY` is unset. To enable model mode, copy `.env.example` to `.env`, set the following values and restart the server. Use a provider and model that support streaming and native tool calling on an OpenAI-compatible Chat Completions endpoint. This Groq configuration was used for the provider validation.
+Genie uses its built-in rules when `GENIE_API_KEY` is unset. To enable model mode, copy `.env.example` to `.env` if needed, set the following values and restart the server. Use a provider and model that support streaming and native tool calling on an OpenAI-compatible Chat Completions endpoint. Qwen passed the single-case diagnostic below and is the candidate for the next full eval.
 
 ```dotenv
 GENIE_API_BASE=https://api.groq.com/openai/v1
 GENIE_API_KEY=<your Groq API key>
-GENIE_MODEL=openai/gpt-oss-120b
+GENIE_MODEL=qwen/qwen3.8-27b
+GENIE_INPUT_USD_PER_MTOK=0.80
+GENIE_OUTPUT_USD_PER_MTOK=4.00
 ```
 
-The model selects eligible Twiggy MCP tools and uses their results to answer in chat. Twiggy validates tool calls, enforces cart restrictions and prepares the authoritative checkout preview. The server handles explicit approval and places the order. Orders above ₹2,000 require a high-total acknowledgement and then a separate approval of the refreshed preview. If the provider fails, Genie ends the turn and reports saved state when a write may have occurred.
+Qwen is a preview model on Groq. Confirm that it is available in your project and use its applicable rates when estimating costs. The published free limits for Qwen and GPT-OSS 120B are both 10 requests per minute, 100 requests per day and 8,000 tokens per minute. One Genie turn can make multiple provider requests. Pacing helps with minute limits and does not increase the daily quota. [Qwen model and rates](https://console.groq.com/docs/model/qwen/qwen3.8-27b) · [Groq rate limits](https://console.groq.com/docs/rate-limits)
+
+The model selects eligible Twiggy MCP tools and uses their results to answer in chat. Twiggy validates tool calls, enforces cart restrictions and prepares the authoritative checkout preview. When the customer explicitly asks Genie to choose a dish within stated constraints, Genie can use a verified result if the model stops after search. The server handles explicit approval and places the order. Orders above ₹2,000 require a high-total acknowledgement and then a separate approval of the refreshed preview. A provider request rejected with HTTP 429 can be retried once if `Retry-After` is at most six seconds. If recovery fails, Genie ends the turn and reports saved state when a write may have occurred.
 
 LangSmith trace delivery is opt-in. Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY` and optionally `LANGSMITH_PROJECT`. Traces contain operational metadata such as the mode, model, tool names, timing, status, token counts and cost. Chat text, profile values, tool inputs and outputs, and credentials are excluded from traces. The model provider receives the conversation context and the tool data it needs to answer.
 
@@ -51,6 +59,8 @@ npx mcp-inspector --cli http://127.0.0.1:3000/mcp \
   --method tools/call --tool-name get_menu --tool-arg restaurant_id=R001 \
   --header "Authorization: Bearer $TOKEN"
 ```
+
+Local verification with MCP Inspector covered strict tool discovery and an authenticated `get_menu` call for `R007`. The menu returned typed dish data and omitted the injected description.
 
 | Tool | Example arguments |
 | --- | --- |
@@ -93,7 +103,17 @@ The report includes end-to-end latency with state reads, MCP tool calls and tota
 | Average end-to-end latency | 77.15 ms | Pending |
 | Total model cost | $0 | Pending |
 
-On commit `9342e40`, the Groq `openai/gpt-oss-120b` diagnostic passed intent 1 with six MCP calls, 1,741 ms end-to-end latency and an estimated cost of $0.00100150. The paced run on that commit was stopped after 26 of 40 intents. It recorded 7 passes, 6 task misses and 13 provider-unavailable events. The HTTP status was unavailable for those events. The run stopped before an aggregate score or model smoke results. A full model evaluation on the current code is pending.
+On commit `9342e40`, the Groq `openai/gpt-oss-120b` diagnostic passed intent 1 with six MCP calls, 1,741 ms end-to-end latency and an estimated cost of $0.00100150. The separate paced run stopped after intents 1–26 and produced no aggregate score or model smoke results. The IDs below correspond to the queries in [the original intent file](data/twiggy_genie_v1/intents.json).
+
+| Outcome | Intent IDs |
+| --- | --- |
+| Passed (7) | 2, 3, 4, 11, 18, 22, 25 |
+| Task missed (6) | 1, 6, 9, 16, 17, 23 |
+| Provider unavailable (13) | 5, 7, 8, 10, 12, 13, 14, 15, 19, 20, 21, 24, 26 |
+
+The original response traces and provider HTTP statuses were not retained. The provider errors do not establish how the model would have scored on those cases. The rules baseline in the table is historical. A complete model evaluation on the current code, including Qwen, is pending. To retain per-case output even if you stop a future run, use `npm run eval -- --mode model --delay-ms 20000 2>&1 | Tee-Object -FilePath .local/groq-eval.log` in PowerShell after creating `.local`.
+
+A `qwen/qwen3.8-27b` run of intent 1 passed after the search and rate-limit fixes. It reported 0 constraint violations, 0 execution errors, six MCP calls, 1,998 ms end-to-end latency, and an estimated cost of $0.00624. This single-case diagnostic predates the tool-loop and context changes.
 
 The smoke cases use a paraphrased dosa request and a contextual quantity edit before checkout. They check the basket after each request and verify the saved order after approval. Rules mode passed the quantity edit and offered a Medu Vada in response to the paraphrase, for a smoke score of 1 / 2. The runner withheld approval of the mismatched basket.
 
@@ -103,11 +123,50 @@ Intent 6 names “Spice House 7.” The reviewed expectation allows Genie to ask
 
 ## Deploy
 
+### Railway Free
+
+The repository's root Dockerfile packages the web app, commerce API, MCP server and catalogue in one service. SQLite stays on a Railway volume. Start with a fresh database on Railway and keep one replica.
+
+1. Push the submission branch to GitHub. In [Railway](https://railway.com/new), choose **New Project → Deploy from GitHub Repo**, select the Twiggy repository and use **Add Variables** to stage the service. In **Settings → Source**, select the branch you pushed if it differs from the default. Use the repository root and let Railway run the Dockerfile command. [Railway GitHub deployment guide](https://docs.railway.com/quick-start)
+2. Add a **Volume** on the project canvas, attach it to the Twiggy service and set the mount path to `/var/lib/twiggy`. SQLite will use `/var/lib/twiggy/twiggy.sqlite`. The container checks that the volume is attached before starting on Railway. [Railway volume guide](https://docs.railway.com/volumes)
+3. In the service's **Variables** tab, add the following values. Enter the real Groq key and Google OAuth client ID in Railway. `RAILWAY_RUN_UID` lets the startup script prepare the root-owned volume. It drops to the image's `node` user before the server starts. Keep `EVAL_TOKEN_KEY` unset so the automated evaluator can obtain tokens using the required public contract. [Railway variables](https://docs.railway.com/variables) · [Volume permissions](https://docs.railway.com/volumes#permissions)
+
+   ```dotenv
+   PORT=3000
+   RAILWAY_RUN_UID=0
+   EVAL_TOKEN_ENABLED=true
+   GENIE_API_BASE=https://api.groq.com/openai/v1
+   GENIE_MODEL=qwen/qwen3.8-27b
+   GENIE_API_KEY=<your Groq key>
+   GOOGLE_CLIENT_ID=<your Google OAuth web client ID>
+   ```
+
+4. In service **Settings**, set the HTTP healthcheck path to `/health`. Deploy the staged changes. Under **Networking → Public Networking**, choose **Generate Domain** and use target port `3000` if prompted. [Railway healthchecks](https://docs.railway.com/deployments/healthchecks) · [Public networking](https://docs.railway.com/networking/public-networking)
+5. Add the exact new `https://…up.railway.app` origin under **Authorized JavaScript origins** for that Web application client in [Google Cloud](https://console.cloud.google.com/auth/clients). Open the Railway URL and confirm that Google sign-in works and Genie shows tool activity while replying.
+
+Verify the public endpoints in PowerShell. Replace the example URL with your generated domain.
+
+```powershell
+$twiggyUrl = 'https://your-app.up.railway.app'
+Invoke-RestMethod "$twiggyUrl/health"
+$profile = @{ diet = 'veg'; allergens = @('peanut'); city = 'Bengaluru'; budget = 500 }
+$token = (Invoke-RestMethod "$twiggyUrl/api/eval/token" -Method Post -ContentType 'application/json' -Body ($profile | ConvertTo-Json)).token
+npx mcp-inspector --cli "$twiggyUrl/mcp" --method tools/list --strict --header "Authorization: Bearer $token"
+```
+
+The web app and `/mcp` use the same domain. To verify the volume, add an item to a test account's cart, redeploy the service and confirm the cart is still there. Check [Railway Free plan limits](https://docs.railway.com/pricing/free-plan) for sleep and monthly usage. If a Limited Trial restricts outbound requests, check Railway's GitHub verification status before testing Google and Groq.
+
+### Docker on another host
+
 ```sh
 docker build -t twiggy-genie .
 docker run --rm -p 127.0.0.1:3000:3000 -v twiggy-data:/var/lib/twiggy twiggy-genie
 ```
 
 Run one instance with a persistent, writable volume at `/var/lib/twiggy`. Put an HTTPS reverse proxy in front of the app and preserve streaming for the chat and order event routes. Keep `EVAL_TOKEN_ENABLED=true` for the competition evaluator. For a private test instance, set `EVAL_TOKEN_KEY` and pass it as `X-Twiggy-Eval-Key`. For a deployment with regular accounts only, set `EVAL_TOKEN_ENABLED=false`.
+
+Vercel Functions provide temporary, instance-local disk space. Hosting the full backend on Vercel requires a shared database for accounts, carts, orders and Genie sessions. [Vercel Functions file system support](https://vercel.com/docs/functions/runtimes#file-system-support)
+
+Pass model and Google settings as environment variables in the deployment. Use a Docker environment file with the service's production settings, including `HOST=0.0.0.0` and `TWIGGY_DB=/var/lib/twiggy/twiggy.sqlite`, if you override the image defaults. Register the deployed site's exact HTTPS origin with the Google client. Check `/health` and the authenticated `/mcp` endpoint at the deployment URL before submitting.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the state model, safety checks, and REST routes. The server uses the [official MCP TypeScript SDK](https://ts.sdk.modelcontextprotocol.io/server).

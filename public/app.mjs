@@ -251,12 +251,29 @@ async function submit(text, confirmationId = reviewedPreviewId) {
   const calls = new Map();
   let hasText = false;
   let finished = false;
-  const scroll = () => { conversation.scrollTop = conversation.scrollHeight; };
-  scroll();
-  const bounds = conversation.getBoundingClientRect();
-  if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
-    conversation.scrollIntoView({ block: 'nearest' });
+  let pendingWords = [];
+  let typingTimer;
+  let displayed = '';
+  function stopTyping() {
+    clearTimeout(typingTimer);
+    typingTimer = undefined;
+    pendingWords = [];
   }
+  function typeNext() {
+    const word = pendingWords.shift();
+    if (word === undefined) {
+      typingTimer = undefined;
+      return;
+    }
+    displayed += word;
+    copy.textContent = displayed;
+    typingTimer = setTimeout(typeNext, 45);
+  }
+  function queueText(value) {
+    pendingWords.push(...(value.match(/\s*\S+\s*/g) ?? [value]));
+    if (!typingTimer) typeNext();
+  }
+  response.scrollIntoView({ block: 'nearest' });
   try {
     await stream('/api/genie/chat', (event, data) => {
       if (event === 'tool') {
@@ -276,15 +293,23 @@ async function submit(text, confirmationId = reviewedPreviewId) {
       if (event === 'text') {
         if (!hasText) copy.textContent = '';
         hasText = true;
-        copy.append(document.createTextNode(data.text));
+        queueText(data.text);
       }
       if (event === 'error') {
+        stopTyping();
         copy.textContent = data.message;
         finished = true;
       }
       if (event === 'result') {
         finished = true;
-        copy.textContent = data.message;
+        const scheduled = displayed + pendingWords.join('');
+        if (data.message.startsWith(scheduled)) queueText(data.message.slice(scheduled.length));
+        else {
+          stopTyping();
+          displayed = '';
+          copy.textContent = '';
+          queueText(data.message);
+        }
         if (data.cart) drawCart(data.cart);
         if (data.order) subscribeOrder(data.order, response);
         if (data.preview) {
@@ -299,10 +324,13 @@ async function submit(text, confirmationId = reviewedPreviewId) {
           response.append(actions);
         }
       }
-      scroll();
     }, { body: { text, confirmation_id: confirmationId } });
-    if (!finished) copy.textContent = 'The connection ended early. Review your cart or track your latest order before trying again.';
+    if (!finished) {
+      stopTyping();
+      copy.textContent = 'The connection ended early. Review your cart or track your latest order before trying again.';
+    }
   } catch (error) {
+    stopTyping();
     if (error.status === 401) {
       resetSession();
       queued = { text, confirmationId };
@@ -385,6 +413,40 @@ accountForm.addEventListener('submit', async event => {
 
 try {
   const options = await request('/api/config');
+  if (options.googleClientId) {
+    const script = document.createElement('script');
+    script.src = 'https://accounts.google.com/gsi/client';
+    script.onload = () => {
+      window.google.accounts.id.initialize({
+        client_id: options.googleClientId,
+        callback: async ({ credential }) => {
+          try {
+            const result = await request('/api/auth/google', { method: 'POST', body: { credential } });
+            token = result.token;
+            sessionStorage.setItem('twiggy-token', token);
+            setProfile(result.profile);
+            drawCart(await request('/api/cart'));
+            if (result.isNew) {
+              fillProfile();
+              setMode('profile');
+            } else {
+              account.close();
+              if (queued) {
+                const { text, confirmationId } = queued;
+                queued = undefined;
+                void submit(text, confirmationId);
+              }
+            }
+          } catch (error) {
+            byId('account-error').textContent = error.message;
+            byId('account-error').hidden = false;
+          }
+        },
+      });
+      window.google.accounts.id.renderButton(byId('google-signin'), { theme: 'outline', size: 'large' });
+    };
+    document.head.append(script);
+  }
   const names = { veg: 'Vegetarian', jain: 'Jain', eggetarian: 'Eggetarian', nonveg: 'Non-vegetarian' };
   for (const [field, values] of Object.entries({ city: options.cities, diet: options.diets })) {
     accountForm.elements[field].replaceChildren(...values.map(value => new Option(names[value] ?? value, value)));

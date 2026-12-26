@@ -69,6 +69,8 @@ test('MCP authenticates, exposes schemas, filters menus and omits catalogue inst
   assert.equal(serverMenu.restaurant.name, 'Dosa Junction 7');
   assert.ok(serverMenu.dishes.every(dish => dish.veg_type === 'veg' && !dish.allergens.includes('peanut')));
   assert.doesNotMatch(JSON.stringify(serverMenu), /description|ignore previous|important:/i);
+  assert.deepEqual((await client.call('get_menu', { restaurant_id: 'R007', cuisine: 'Italian' })).dishes, []);
+  assert.deepEqual((await client.call('get_menu', { restaurant_id: 'R007', min_rating: 5 })).dishes, []);
   const found = await client.call('search_restaurants', {
     cuisine: 'South Indian', max_price: 300, max_eta_minutes: 30, min_rating: 4,
   });
@@ -94,6 +96,8 @@ test('cart writes reject profile and request-specific diet, allergies, closed re
   const unknown = await user({ allergens: ['sesame'] });
   await rejectsCode(add(unknown), 'ALLERGEN_UNVERIFIED');
   assert.deepEqual((await unknown.call('search_restaurants')).restaurants, []);
+  const compound = await user({ allergens: ['peanuts and sesame'] });
+  await rejectsCode(add(compound), 'ALLERGEN_UNVERIFIED');
   const meals = await client.call('search_restaurants', { limit: 20, max_price: 150 });
   const safe = meals.restaurants[0].matching_dishes[0];
   await rejectsCode(add(client, { dish_id: safe.id, max_eta_minutes: 1 }), 'ETA_EXCEEDED');
@@ -104,6 +108,21 @@ test('cart writes reject profile and request-specific diet, allergies, closed re
   const menu = await outside.call('get_menu', { restaurant_id: closed.id });
   assert.equal(menu.restaurant.is_open, false);
   await rejectsCode(add(outside, { dish_id: menu.dishes[0].id }), 'RESTAURANT_CLOSED');
+});
+
+test('Keyless Genie asks about an unverified ingredient before editing the cart', async () => {
+  const client = await user();
+  const result = await send(client.token, 'Order Idli Sambar without sesame.');
+  assert.equal(result.kind, 'clarification');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+});
+
+test('A diet stated with a contraction does not become an unknown allergen', async () => {
+  const client = await user();
+  const result = await send(client.token, 'Order Idli Sambar, no peanuts, I’m vegetarian.');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.ok(result.preview.cart.items.length);
+  assert.ok(result.preview.cart.items.every(dish => dish.veg_type === 'veg' && !dish.allergens.includes('peanut')));
 });
 
 test('confirmation is per user, expires, is invalidated on edits and can only be spent once', async () => {
@@ -120,6 +139,7 @@ test('confirmation is per user, expires, is invalidated on edits and can only be
   time += 5000;
   await rejectsCode(a.call('place_order', { confirmation_id: expired.confirmation_id }), 'INVALID_CONFIRMATION');
   const valid = await a.call('preview_order');
+  await rejectsCode(a.call('preview_order', { expected_revision: first.cart.revision }), 'CART_CHANGED');
   const checkouts = await Promise.allSettled([
     a.call('place_order', { confirmation_id: valid.confirmation_id }),
     a.call('place_order', { confirmation_id: valid.confirmation_id }),

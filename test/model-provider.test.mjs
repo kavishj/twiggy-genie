@@ -73,7 +73,7 @@ test('requests native tools, reassembles streamed calls and withholds mixed text
   assert.deepEqual(requests, [{
     path: '/v1/chat/completions', method: 'POST', auth: 'Bearer fixture-secret',
     body: {
-      model: 'fixture-model', messages, tools, stream: true, stream_options: { include_usage: true },
+      model: 'fixture-model', messages, tools, parallel_tool_calls: false, stream: true, stream_options: { include_usage: true },
     },
   }]);
   assert.deepEqual(result, {
@@ -170,6 +170,25 @@ test('sanitizes provider HTTP errors and in-stream error frames', async t => {
   await assert.rejects(requestModel({ model: stream.model, messages }), {
     code: 'provider_error', message: 'Model provider reported an error.',
   });
+});
+
+test('honors a short provider Retry-After once without repeating a streamed response', async t => {
+  let attempts = 0;
+  const { model, requests } = await startProvider(t, response => {
+    if (++attempts === 1) {
+      response.writeHead(429, { 'Retry-After': '0' });
+      response.end();
+      return;
+    }
+    response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    response.end(`${choice({ content: 'What sounds good today?' })}${choice({}, 'stop')}${done}`);
+  });
+  const emitted = [];
+  const result = await requestModel({ model, messages, onText: text => emitted.push(text) });
+  assert.equal(result.text, 'What sounds good today?');
+  assert.deepEqual(emitted, [result.text]);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].body, requests[1].body);
 });
 
 test('stops a hanging response when the caller cancels', async t => {

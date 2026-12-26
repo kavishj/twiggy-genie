@@ -3,7 +3,7 @@ import { cuisines, dishNames, restaurantNames } from './commerce.mjs';
 import { readAllergyIntent } from './allergy-intent.mjs';
 
 const quantityWords = {
-  'a couple': 2, couple: 2, zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
+  'a couple': 2, couple: 2, 'a pair': 2, zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
   six: 6, seven: 7, eight: 8, nine: 9, ten: 10, a: 1,
 };
 const quantityPattern = `([0-9]+|${Object.keys(quantityWords).join('|')})`;
@@ -16,6 +16,9 @@ const countAfterDish = new RegExp(
   `^\\s+(?:for\\s+|[x×]\\s*)${quantityPattern}\\b(?![.,]\\d|\\s*(?:min(?:ute)?s?|rupees?|rs|stars?|rating)\\b)`,
 );
 const countAfterEdit = new RegExp(`\\b(?:make (?:it|that)|set (?:it |that )?to|quantity (?:of|to))\\s+${quantityPattern}\\b(?![.,]\\d)`);
+const countForDescription = new RegExp(
+  `\\b(?:add|order|get me|send me|send over|bring me|have|get|want|like)\\s+${quantityPattern}\\s+(?:${countUnit}\\s+of|of)\\b`,
+);
 const precedingBudget = /(?:₹|\b(?:under|below|up to|at most|budget(?: of)?|less than|within)\s*(?:₹|rs\.?|inr)?)\s*$/;
 const number = value => quantityWords[value] ?? Number(value);
 const normalize = text => text.toLowerCase().replace(/[’']/g, '').replace(/-/g, ' ');
@@ -91,8 +94,9 @@ export function parseIntent(text) {
   const target = swap ? swapParts?.[2] ?? '' : foodText;
   const dish = matchDish(target);
   const cartEditCount = countAfterEdit.exec(input);
+  const describedCount = countForDescription.exec(target);
   const quantity = cartEditCount ? number(cartEditCount[1])
-    : portionsNear(target, dish?.match ?? genericFood.exec(target));
+    : portionsNear(target, dish?.match ?? genericFood.exec(target)) ?? (describedCount ? number(describedCount[1]) : undefined);
   return {
     action, explicitOrder, meal, quantity, excluded, allergy,
     dish: dish?.name,

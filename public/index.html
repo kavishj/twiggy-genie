@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#151210">
+  <meta name="theme-color" content="#fbf1e1">
   <title>Twiggy Genie</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.mjs"></script>
@@ -17,51 +17,38 @@
     <nav class="header-actions" aria-label="Account and cart">
       <a href="#cart" class="quiet cart-link">Cart <span id="mobile-cart-count">0</span></a>
       <button id="profile-button" class="quiet profile" type="button" aria-haspopup="dialog">
-        <span class="status-pip" aria-hidden="true"></span><span id="profile-label">Sign in</span>
-        <span aria-hidden="true">⌄</span>
+        <span id="profile-label">Sign in</span>
       </button>
     </nav>
   </header>
   <main class="workspace shell">
     <div class="main-column">
-      <section class="hero surface" aria-labelledby="hero-title">
-        <div class="hero-copy">
-          <p class="kicker"><span class="status-pip" aria-hidden="true"></span> Ask Genie</p>
-          <h1 id="hero-title">Dinner,<br><em>sorted.</em></h1>
-          <p class="lede">Tell Genie what sounds good, what to avoid, and when you want it.</p>
+      <section class="chat-panel" aria-labelledby="chat-title">
+        <div class="chat-heading">
+          <div class="intro-copy">
+            <h1 id="chat-title">Just say what you’re <em>hungry for.</em></h1>
+            <p>Tell Genie what you’re craving, what to avoid, or how much you want to spend.</p>
+          </div>
+          <img class="intro-image" src="/assets/dosa.webp" alt="Masala dosa served with chutneys" width="1440" height="960">
+        </div>
+        <div class="conversation" id="conversation" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Conversation with Genie"></div>
+        <div class="chat-footer">
+          <div class="prompts" id="welcome" aria-label="Try a request">
+            <button class="quiet" type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300</button>
+            <button class="quiet" type="button" data-prompt="Show me street food">Street food</button>
+            <button class="quiet" type="button" data-prompt="Show me masala dosa options">Masala dosa</button>
+          </div>
           <form class="composer" id="composer">
             <label class="sr-only" for="message">Message Genie</label>
-            <span class="composer-mark" aria-hidden="true">✦</span>
-            <input id="message" name="message" placeholder="What are you craving?" required maxlength="2000" autocomplete="off">
+            <input id="message" name="message" placeholder="Try ‘masala dosa under ₹300’" required maxlength="2000" autocomplete="off">
             <button id="send" class="send" type="submit" aria-label="Send message">↑</button>
           </form>
-          <div class="prompts" aria-label="Try a request">
-            <button class="quiet" type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300 <span aria-hidden="true">↗</span></button>
-            <button class="quiet" type="button" data-prompt="Show me street food">Street food <span aria-hidden="true">↗</span></button>
-            <button class="quiet" type="button" data-prompt="Make it two">Make it two <span aria-hidden="true">↗</span></button>
-          </div>
         </div>
       </section>
-      <div class="below-hero">
-        <section class="chat-panel surface" aria-labelledby="chat-title">
-          <h2 id="chat-title">Genie chat</h2>
-          <div class="conversation" id="conversation" role="log" aria-live="polite" aria-relevant="additions text" aria-labelledby="chat-title" tabindex="0">
-            <p id="welcome" class="chat-copy greeting"><span aria-hidden="true">✦</span> What sounds good today?</p>
-          </div>
-        </section>
-        <article class="dish surface">
-          <img src="/assets/dosa.webp" alt="Masala dosa with chutneys" width="1440" height="960">
-          <div class="dish-info">
-            <p class="kicker">South Indian</p>
-            <h3>Masala dosa</h3>
-            <button class="quiet" type="button" data-prompt="Show me masala dosa options">Find dosas <span aria-hidden="true">↗</span></button>
-          </div>
-        </article>
-      </div>
     </div>
-    <aside id="cart" class="cart surface" aria-labelledby="cart-heading" tabindex="-1">
+    <aside id="cart" class="cart" aria-labelledby="cart-heading" tabindex="-1">
       <div class="cart-head">
-        <div><p class="kicker">Your order</p><h2 id="cart-heading">Live cart</h2></div>
+        <h2 id="cart-heading">Your cart</h2>
         <span class="cart-icon"><span class="sr-only">Items in cart</span><span id="cart-count">0</span></span>
       </div>
       <p id="cart-status" class="cart-status" role="status" hidden></p>
@@ -70,7 +57,7 @@
       </div>
       <p id="cart-error" class="error" role="alert" hidden></p>
       <div class="cart-total"><span>Total</span><strong id="cart-total">₹0</strong></div>
-      <button type="button" id="checkout" class="primary" disabled>Review order <span aria-hidden="true">↗</span></button>
+      <button type="button" id="checkout" class="primary" disabled>Review order</button>
       <section id="tracking" class="tracking" aria-live="polite" hidden></section>
     </aside>
   </main>
@@ -81,6 +68,7 @@
         <button type="button" id="close-account" class="icon-button" aria-label="Close">×</button>
       </header>
       <div id="credentials">
+        <div id="google-signin"></div>
         <label>Email<input name="email" type="email" autocomplete="email" maxlength="254"></label>
         <label>Password<input name="password" type="password" autocomplete="current-password" minlength="10" maxlength="128"></label>
       </div>

@@ -2,12 +2,14 @@ import express from 'express';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { OAuth2Client } from 'google-auth-library';
 import { CommerceError, createCommerce } from './commerce.mjs';
 import { cities, diets, profileSchema, toolContracts } from './contracts.mjs';
 import { runGenie } from './genie.mjs';
 import { createGenieTracer } from './genie-tracing.mjs';
 import { connectTwiggy, handleMcp } from './mcp.mjs';
 import { requestModel as providerRequest } from './model-provider.mjs';
+import { rememberModelExchange } from './model-context.mjs';
 import { openStore } from './store.mjs';
 
 const credentials = z.object({ email: z.email().max(254), password: z.string().min(10).max(128) });
@@ -85,16 +87,31 @@ export async function startServer({
     res.set({
       'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; style-src 'self' https://accounts.google.com/gsi/style; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     });
     if (req.path.startsWith('/api') || req.path === '/mcp') res.set('Cache-Control', 'no-store');
     next();
   });
   app.use(express.json({ limit: '32kb' }));
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/api/config', (_req, res) => res.json({ cities, diets }));
+  app.get('/api/config', (_req, res) => res.json({ cities, diets, googleClientId: process.env.GOOGLE_CLIENT_ID || null }));
 
   const accountLimit = rateLimit(30, 60_000);
+  app.post('/api/auth/google', accountLimit, async (req, res) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    if (!clientId) throw new CommerceError('GOOGLE_NOT_CONFIGURED', 'Google sign-in is not configured.', 503);
+    const { credential } = z.object({ credential: z.string().min(1).max(10000) }).parse(req.body);
+    let payload;
+    try {
+      payload = (await new OAuth2Client(clientId).verifyIdToken({ idToken: credential, audience: clientId })).getPayload();
+    } catch {
+      throw new CommerceError('INVALID_LOGIN', 'Google sign-in could not be verified.', 401);
+    }
+    if (!payload?.sub) throw new CommerceError('INVALID_LOGIN', 'Google sign-in could not be verified.', 401);
+    const isNew = !store.googleUser(payload.sub);
+    const user = store.createGoogleUser(payload.sub);
+    res.json({ profile: user.profile, token: store.createSession(user.id), isNew });
+  });
   app.post('/api/auth/signup', accountLimit, async (req, res) => {
     const input = signup.parse(req.body);
     const user = await store.createUser(input.profile, input.email.toLowerCase(), input.password);
@@ -227,6 +244,7 @@ export async function startServer({
       const { streamed, ...result } = await runGenie({
         text, confirmationId, user: req.user, state, call, emit, model, requestModel, turn, signal,
       });
+      if (mode === 'model') rememberModelExchange(state, req.user.profile, text, result);
       store.saveConversation(req.token, state);
       if (!streamed) emit('text', { text: result.message });
       emit('result', { ...result, mode });
