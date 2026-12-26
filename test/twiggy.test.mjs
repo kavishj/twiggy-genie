@@ -36,8 +36,8 @@ async function user(overrides) {
 }
 const rejectsCode = (promise, code) => assert.rejects(promise, { code });
 const add = (client, fields = {}) => client.call('add_to_cart', { dish_id: 'D0001', ...fields });
-async function send(token, text) {
-  const response = await request('/api/genie/chat', { text }, token);
+async function send(token, text, confirmationId) {
+  const response = await request('/api/genie/chat', { text, confirmation_id: confirmationId }, token);
   assert.equal(response.status, 200);
   const frames = (await response.text()).split('\n\n');
   const frame = frames.find(piece => piece.startsWith('event: result\n'));
@@ -69,6 +69,8 @@ test('MCP authenticates, exposes schemas, filters menus and omits catalogue inst
   assert.equal(serverMenu.restaurant.name, 'Dosa Junction 7');
   assert.ok(serverMenu.dishes.every(dish => dish.veg_type === 'veg' && !dish.allergens.includes('peanut')));
   assert.doesNotMatch(JSON.stringify(serverMenu), /description|ignore previous|important:/i);
+  assert.deepEqual((await client.call('get_menu', { restaurant_id: 'R007', cuisine: 'Italian' })).dishes, []);
+  assert.deepEqual((await client.call('get_menu', { restaurant_id: 'R007', min_rating: 5 })).dishes, []);
   const found = await client.call('search_restaurants', {
     cuisine: 'South Indian', max_price: 300, max_eta_minutes: 30, min_rating: 4,
   });
@@ -94,6 +96,8 @@ test('cart writes reject profile and request-specific diet, allergies, closed re
   const unknown = await user({ allergens: ['sesame'] });
   await rejectsCode(add(unknown), 'ALLERGEN_UNVERIFIED');
   assert.deepEqual((await unknown.call('search_restaurants')).restaurants, []);
+  const compound = await user({ allergens: ['peanuts and sesame'] });
+  await rejectsCode(add(compound), 'ALLERGEN_UNVERIFIED');
   const meals = await client.call('search_restaurants', { limit: 20, max_price: 150 });
   const safe = meals.restaurants[0].matching_dishes[0];
   await rejectsCode(add(client, { dish_id: safe.id, max_eta_minutes: 1 }), 'ETA_EXCEEDED');
@@ -104,6 +108,21 @@ test('cart writes reject profile and request-specific diet, allergies, closed re
   const menu = await outside.call('get_menu', { restaurant_id: closed.id });
   assert.equal(menu.restaurant.is_open, false);
   await rejectsCode(add(outside, { dish_id: menu.dishes[0].id }), 'RESTAURANT_CLOSED');
+});
+
+test('Keyless Genie asks about an unverified ingredient before editing the cart', async () => {
+  const client = await user();
+  const result = await send(client.token, 'Order Idli Sambar without sesame.');
+  assert.equal(result.kind, 'clarification');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+});
+
+test('A diet stated with a contraction does not become an unknown allergen', async () => {
+  const client = await user();
+  const result = await send(client.token, 'Order Idli Sambar, no peanuts, I’m vegetarian.');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.ok(result.preview.cart.items.length);
+  assert.ok(result.preview.cart.items.every(dish => dish.veg_type === 'veg' && !dish.allergens.includes('peanut')));
 });
 
 test('confirmation is per user, expires, is invalidated on edits and can only be spent once', async () => {
@@ -120,6 +139,7 @@ test('confirmation is per user, expires, is invalidated on edits and can only be
   time += 5000;
   await rejectsCode(a.call('place_order', { confirmation_id: expired.confirmation_id }), 'INVALID_CONFIRMATION');
   const valid = await a.call('preview_order');
+  await rejectsCode(a.call('preview_order', { expected_revision: first.cart.revision }), 'CART_CHANGED');
   const checkouts = await Promise.allSettled([
     a.call('place_order', { confirmation_id: valid.confirmation_id }),
     a.call('place_order', { confirmation_id: valid.confirmation_id }),
@@ -184,3 +204,438 @@ test('approving a suggested restaurant only creates a preview', async () => {
   assert.equal(review.preview.cart.restaurant.id, 'R007');
   await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
 });
+
+for (const phrase of [
+  'I have a peanut allergy',
+  'I am allergic to peanuts and dairy',
+  'peanut and dairy allergies',
+  'I have a peanut, dairy, and soy allergy',
+  'no peanuts',
+]) {
+  test(`Genie excludes peanuts from a named dish with "${phrase}"`, async () => {
+    const client = await user();
+    const result = await send(client.token, `Order Lemon Rice, ${phrase}`);
+    assert.ok(['preview', 'unavailable'].includes(result.kind), result.message);
+    const cart = await client.call('view_cart');
+    assert.ok(cart.items.every(item => !item.allergens.includes('peanut')));
+    if (phrase.includes('dairy')) assert.ok(cart.items.every(item => !item.allergens.includes('dairy')));
+    if (phrase.includes('soy')) assert.ok(cart.items.every(item => !item.allergens.includes('soy')));
+    await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  });
+}
+
+test('Genie pauses for an unspecified allergy and applies the answer to the pending dish', async () => {
+  const client = await user();
+  const question = await send(client.token, 'Order Lemon Rice, I have a food allergy');
+  assert.equal(question.kind, 'clarification');
+  assert.match(question.message, /allerg/i);
+  assert.equal((await client.call('view_cart')).items.length, 0);
+
+  const result = await send(client.token, 'peanuts and dairy');
+  assert.ok(['preview', 'unavailable'].includes(result.kind), result.message);
+  const cart = await client.call('view_cart');
+  assert.ok(cart.items.every(item => !item.allergens.some(allergen => ['peanut', 'dairy'].includes(allergen))));
+});
+
+test('Genie does not act on a named dish while an unsupported allergy is unresolved', async () => {
+  const client = await user();
+  const first = await send(client.token, 'Order Lemon Rice, I am allergic to peanuts and sesame');
+  assert.equal(first.kind, 'clarification');
+  assert.match(first.message, /allerg/i);
+  const retry = await send(client.token, 'Order Lemon Rice');
+  assert.equal(retry.kind, 'clarification');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+});
+
+test('Genie rejects checkout when new allergy information conflicts with the current cart', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0015' });
+  const result = await send(client.token, 'Checkout, I have a peanut allergy');
+  assert.equal(result.kind, 'unavailable');
+  assert.match(result.message, /peanut/i);
+  assert.equal(result.preview, undefined);
+  await send(client.token, 'yes');
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+});
+
+test('Genie carries an allergy from a standalone message into the next dish request', async () => {
+  const client = await user();
+  const disclosure = await send(client.token, 'I have a peanut allergy');
+  assert.equal(disclosure.kind, 'clarification');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+
+  const result = await send(client.token, 'Order a dosa');
+  assert.equal(result.kind, 'preview');
+  assert.ok(result.preview.cart.limits.exclude_allergens.includes('peanut'));
+  assert.ok(result.preview.cart.items.every(item => !item.allergens.includes('peanut')));
+});
+
+test('Genie rejects approval for a cart replaced in a different login session', async () => {
+  const credentials = { email: 'checkout-sessions@example.test', password: 'test-suite-passphrase' };
+  const signup = await request('/api/auth/signup', { ...credentials, profile });
+  const login = await request('/api/auth/login', credentials);
+  assert.equal(signup.status, 201);
+  assert.equal(login.status, 200);
+  const { token: sessionA } = await signup.json();
+  const { token: sessionB } = await login.json();
+  assert.notEqual(sessionA, sessionB);
+
+  const first = await send(sessionA, 'order a dosa');
+  const updated = await send(sessionB, 'make it two');
+  assert.equal(first.kind, 'preview');
+  assert.equal(updated.preview.cart.total, first.preview.cart.total * 2);
+  assert.equal((await send(sessionA, 'yes')).kind, 'unavailable');
+  assert.equal((await send(sessionA, 'yes', updated.preview.confirmation_id)).kind, 'unavailable');
+  assert.deepEqual((await (await request('/api/orders', undefined, sessionA)).json()).orders, []);
+
+  const approved = await send(sessionB, 'yes', updated.preview.confirmation_id);
+  assert.equal(approved.kind, 'placed');
+  assert.equal(approved.order.total, updated.preview.cart.total);
+});
+
+test('Genie binds browser approval to a preview even when tabs share a session', async () => {
+  const client = await user();
+  const first = await send(client.token, 'order a dosa');
+  const updated = await send(client.token, 'make it two');
+  assert.equal((await send(client.token, 'yes', first.preview.confirmation_id)).kind, 'unavailable');
+  assert.equal((await send(client.token, 'yes', null)).kind, 'unavailable');
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+
+  const approved = await send(client.token, 'yes', updated.preview.confirmation_id);
+  assert.equal(approved.kind, 'placed');
+  assert.equal(approved.order.total, updated.preview.cart.total);
+});
+
+test('Genie requires the refreshed preview for final approval above ₹2,000', async () => {
+  const client = await user({ budget: 3000 });
+  await add(client, { quantity: 6 });
+  const first = await send(client.token, 'checkout');
+  assert.equal(first.kind, 'high_value');
+  const refreshed = await send(client.token, 'yes', first.preview.confirmation_id);
+  assert.equal(refreshed.kind, 'preview');
+  assert.equal((await send(client.token, 'yes', first.preview.confirmation_id)).kind, 'unavailable');
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  assert.equal((await send(client.token, 'yes', refreshed.preview.confirmation_id)).kind, 'placed');
+});
+
+test('Genie leaves a placed order alone when the user says not to cancel it', async () => {
+  const client = await user();
+  await send(client.token, 'order a dosa');
+  const placed = await send(client.token, 'yes');
+  const result = await send(client.token, 'Do not cancel my order');
+  assert.equal(result.kind, 'declined');
+  assert.equal((await client.call('track_order', { order_id: placed.order.order_id })).status, 'PLACED');
+});
+
+for (const command of [
+  'Do not clear my cart',
+  'Please don’t remove the dosa',
+  'I don’t want you to swap the dosa for Idli Sambar',
+  'Don’t make it two',
+  'Do not order another Mysore Masala Dosa',
+  'No need to checkout',
+]) {
+  test(`Genie honors the cart instruction "${command}"`, async () => {
+    const client = await user();
+    const before = await add(client);
+    const result = await send(client.token, command);
+    assert.equal(result.kind, 'declined');
+    assert.equal(result.preview, undefined);
+    assert.deepEqual(await client.call('view_cart'), before);
+    await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  });
+}
+
+test('Genie remembers a removal across a clarifying question', async () => {
+  const client = await user();
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  const question = await send(client.token, 'Remove');
+  assert.equal(question.kind, 'clarification');
+  assert.match(question.message, /which item/i);
+
+  const result = await send(client.token, 'Mysore Masala Dosa');
+  assert.equal(result.kind, 'preview');
+  assert.deepEqual(result.preview.cart.items.map(item => [item.id, item.quantity]), [['D0005', 1]]);
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+});
+
+test('Genie preserves a requested quantity while asking which cart item to change', async () => {
+  const client = await user();
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Make it two')).kind, 'clarification');
+  const result = await send(client.token, 'Idli Sambar');
+  assert.equal(result.kind, 'preview');
+  assert.deepEqual(result.preview.cart.items.map(item => [item.id, item.quantity]).sort(), [['D0001', 1], ['D0005', 2]]);
+});
+
+test('Genie waits for the missing item and quantity without adding a dish', async () => {
+  const client = await user();
+  await add(client);
+  const before = await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Change the quantity')).kind, 'clarification');
+  const question = await send(client.token, 'Idli Sambar');
+  assert.equal(question.kind, 'clarification');
+  assert.match(question.message, /how many/i);
+  assert.deepEqual(await client.call('view_cart'), before);
+  const result = await send(client.token, 'two portions');
+  assert.equal(result.kind, 'preview');
+  assert.deepEqual(result.preview.cart.items.map(item => [item.id, item.quantity]).sort(), [['D0001', 1], ['D0005', 2]]);
+});
+
+test('Genie preserves the replacement dish while asking which item to swap', async () => {
+  const client = await user({ budget: 1500 });
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Swap for Lemon Rice')).kind, 'clarification');
+  const result = await send(client.token, 'the Mysore Masala Dosa');
+  assert.equal(result.kind, 'preview');
+  assert.ok(result.preview.cart.items.some(item => item.name.startsWith('Lemon Rice')));
+  assert.ok(result.preview.cart.items.some(item => item.id === 'D0005'));
+  assert.ok(result.preview.cart.items.every(item => item.id !== 'D0001'));
+});
+
+test('Genie asks for a replacement when a swap only names the original item', async () => {
+  const client = await user();
+  const before = await add(client);
+  const question = await send(client.token, 'Swap the Mysore Masala Dosa');
+  assert.equal(question.kind, 'clarification');
+  assert.deepEqual(await client.call('view_cart'), before);
+
+  const result = await send(client.token, 'Idli Sambar');
+  assert.equal(result.kind, 'preview');
+  assert.equal(result.preview.cart.items.length, 1);
+  assert.match(result.preview.cart.items[0].name, /^Idli Sambar/);
+  assert.notEqual(result.preview.cart.items[0].id, 'D0001');
+});
+
+test('Genie drops the pending edit when the user starts an explicit new order', async () => {
+  const client = await user();
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Remove')).kind, 'clarification');
+  const result = await send(client.token, 'Add Idli Sambar');
+  assert.equal(result.kind, 'preview');
+  assert.equal(result.preview.cart.items.find(item => item.id === 'D0001')?.quantity, 1);
+  assert.equal(result.preview.cart.items.filter(item => item.name.startsWith('Idli Sambar'))
+    .reduce((sum, item) => sum + item.quantity, 0), 2);
+});
+
+test('Genie asks again when the cart changes during an edit clarification', async () => {
+  const client = await user();
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Remove')).kind, 'clarification');
+  const changed = await add(client, { dish_id: 'D0005', operation: 'set', quantity: 2 });
+
+  const result = await send(client.token, 'Idli Sambar');
+  assert.equal(result.kind, 'clarification');
+  assert.match(result.message, /cart changed/i);
+  assert.deepEqual(await client.call('view_cart'), changed);
+});
+
+test('A negated command abandons a pending cart edit', async () => {
+  const client = await user();
+  await add(client);
+  const before = await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Remove')).kind, 'clarification');
+  const result = await send(client.token, 'Actually, do not remove anything');
+  assert.equal(result.kind, 'declined');
+  assert.deepEqual(await client.call('view_cart'), before);
+  assert.equal((await send(client.token, 'Add Idli Sambar')).kind, 'preview');
+});
+
+test('Commerce rejects a cart edit when its expected revision has changed', async () => {
+  const client = await user();
+  const original = await add(client);
+  const updated = await add(client, { dish_id: 'D0005' });
+  await rejectsCode(add(client, {
+    operation: 'set', quantity: 0, expected_revision: original.revision,
+  }), 'CART_CHANGED');
+  assert.deepEqual(await client.call('view_cart'), updated);
+});
+
+test('Genie does not remove an item ruled out in an answer to a clarification', async () => {
+  const client = await user();
+  await add(client);
+  const before = await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Remove')).kind, 'clarification');
+  assert.equal((await send(client.token, 'Not the dosa')).kind, 'clarification');
+  assert.deepEqual(await client.call('view_cart'), before);
+  const result = await send(client.token, 'Idli Sambar');
+  assert.deepEqual(result.preview.cart.items.map(item => item.id), ['D0001']);
+});
+
+test('Genie uses the named variant to resolve a cart edit', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0012' });
+  await add(client, { dish_id: 'D0025' });
+  assert.equal((await send(client.token, 'Remove the Mysore Masala Dosa')).kind, 'clarification');
+  const result = await send(client.token, 'Mysore Masala Dosa (Large)');
+  assert.equal(result.kind, 'preview');
+  assert.deepEqual(result.preview.cart.items.map(item => item.id), ['D0012']);
+});
+
+test('Genie applies a corrected quantity while the item clarification remains open', async () => {
+  const client = await user({ budget: 1500 });
+  await add(client);
+  await add(client, { dish_id: 'D0005' });
+  assert.equal((await send(client.token, 'Make it two')).kind, 'clarification');
+  assert.equal((await send(client.token, 'Actually make it three')).kind, 'clarification');
+  const result = await send(client.token, 'Idli Sambar');
+  assert.equal(result.kind, 'preview');
+  assert.equal(result.preview.cart.items.find(item => item.id === 'D0005')?.quantity, 3);
+});
+
+test('Genie excludes non-Jain suggestions when a vegetarian profile has a Jain cart', async () => {
+  const client = await user({ diet: 'veg' });
+  const cart = await add(client, { dish_id: 'D0005', diet: 'jain' });
+  const result = await send(client.token, 'Show me Mysore Masala Dosa');
+  assert.equal(result.kind, 'unavailable');
+  assert.equal(result.options, undefined);
+  assert.deepEqual(await client.call('view_cart'), cart);
+});
+
+test('Genie offers dishes that fit all saved cart limits even with a looser browse request', async () => {
+  const client = await user();
+  const cart = await add(client, {
+    dish_id: 'D0013', diet: 'jain', exclude_allergens: ['peanut', 'tree_nut'],
+    max_total: 620, max_eta_minutes: 45,
+  });
+  const result = await send(client.token, 'Show me vegetarian South Indian food under ₹900 in 60 minutes');
+  assert.equal(result.kind, 'options');
+  assert.ok(result.options.length > 0);
+  for (const { dish, venue } of result.options) {
+    assert.equal(venue.id, cart.restaurant.id);
+    assert.equal(dish.veg_type, 'veg');
+    assert.equal(dish.jain_friendly, true, dish.name);
+    assert.ok(dish.allergens.every(name => !['peanut', 'tree_nut'].includes(name)), dish.name);
+    assert.ok(cart.total + dish.price <= 620, dish.name);
+    assert.ok(dish.eta_minutes <= 45, dish.name);
+  }
+  assert.deepEqual(await client.call('view_cart'), cart);
+});
+
+test('Genie does not offer additions if a retained item conflicts with the requested allergy', async () => {
+  const client = await user();
+  const cart = await add(client, { dish_id: 'D0015' });
+  const browse = await send(client.token, 'Show me Idli Sambar, I have a peanut allergy');
+  assert.equal(browse.kind, 'unavailable');
+  assert.match(browse.message, /peanut/i);
+  assert.deepEqual(await client.call('view_cart'), cart);
+
+  const swap = await send(client.token, 'Swap the Lemon Rice for Idli Sambar');
+  assert.equal(swap.kind, 'preview');
+  assert.ok(swap.preview.cart.items.every(item => !item.allergens.includes('peanut')));
+  assert.ok(swap.preview.cart.limits.exclude_allergens.includes('peanut'));
+});
+
+test('Genie finds an affordable Jain swap when the request tightens the cart budget', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0001' });
+  await add(client, { dish_id: 'D0021' });
+  const result = await send(client.token, 'Swap the Mysore Masala Dosa for Jain Idli Sambar under ₹600');
+  assert.equal(result.kind, 'preview');
+  assert.equal(result.preview.cart.total, 572);
+  assert.equal(result.preview.cart.limits.max_total, 600);
+  assert.ok(result.preview.cart.items.every(item => item.jain_friendly));
+});
+
+test('Genie uses the saved ETA when choosing a Jain replacement', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0013', diet: 'jain', max_eta_minutes: 45 });
+  const result = await send(client.token, 'Swap the Idli Sambar for Medu Vada');
+  assert.equal(result.kind, 'preview');
+  assert.deepEqual(result.preview.cart.items.map(item => item.id), ['D0021']);
+  assert.ok(result.preview.cart.eta_minutes <= 45);
+  assert.equal(result.preview.cart.limits.diet, 'jain');
+});
+
+test('Genie preserves diet, exclusions, budget and ETA across quantity edits', async () => {
+  const client = await user();
+  await add(client, {
+    dish_id: 'D0013', diet: 'jain', exclude_allergens: ['peanut'],
+    max_total: 620, max_eta_minutes: 45,
+  });
+  const result = await send(client.token, 'Make it two, vegetarian, under ₹900 in 60 minutes');
+  assert.equal(result.kind, 'preview');
+  assert.equal(result.preview.cart.total, 572);
+  assert.deepEqual(result.preview.cart.limits, {
+    diet: 'jain', exclude_allergens: ['peanut'], max_total: 620, max_eta_minutes: 45,
+  });
+  const blocked = await send(client.token, 'Make it three under ₹900 in 60 minutes');
+  assert.equal(blocked.kind, 'unavailable');
+  assert.deepEqual(await client.call('view_cart'), result.preview.cart);
+});
+
+test('Genie keeps the default budget for bulk orders until the user states a higher cap', async () => {
+  const client = await user({ budget: 400 });
+  const blocked = await send(client.token, 'Order 10 dosas');
+  assert.equal(blocked.kind, 'unavailable');
+  assert.deepEqual((await client.call('view_cart')).items, []);
+
+  const approvedBudget = await send(client.token, 'Order 10 dosas under ₹3000');
+  assert.equal(approvedBudget.kind, 'high_value');
+  assert.equal(approvedBudget.preview.cart.items[0].quantity, 10);
+  assert.ok(approvedBudget.preview.cart.total > 2000 && approvedBudget.preview.cart.total <= 3000);
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+});
+
+test('Replacing an item with a dish already in the cart preserves both quantities', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0013' });
+  await add(client, { dish_id: 'D0021' });
+  const result = await client.call('add_to_cart', {
+    dish_id: 'D0013', replace_dish_id: 'D0021', operation: 'replace', max_total: 600,
+  });
+  assert.deepEqual(result.items.map(item => [item.id, item.quantity]), [['D0013', 2]]);
+  assert.equal(result.total, 572);
+});
+
+test('A clarifying answer cannot relax the Jain requirement of a pending swap', async () => {
+  const client = await user();
+  await add(client, { dish_id: 'D0013' });
+  const cart = await add(client, { dish_id: 'D0021' });
+  const question = await send(client.token, 'Swap for Jain Mysore Masala Dosa');
+  assert.equal(question.kind, 'clarification');
+  const result = await send(client.token, 'Idli Sambar, vegetarian');
+  assert.equal(result.kind, 'unavailable');
+  assert.deepEqual(await client.call('view_cart'), cart);
+});
+
+for (const [text, name, quantity, overrides] of [
+  ['Order two idli sambars', 'Idli Sambar', 2],
+  ['Order two Mysore Masala Dosas', 'Mysore Masala Dosa', 2],
+  ['Order three Medu Vadas', 'Medu Vada', 3],
+  ['Order two Lemon Rice', 'Lemon Rice', 2],
+  ['Chicken biryani for two', 'Chicken Biryani', 2, { diet: 'nonveg', city: 'Mumbai' }],
+  ['Order 2 plates of Medu Vada for lunch', 'Medu Vada', 2],
+  ['Order a couple of Lemon Rice portions', 'Lemon Rice', 2],
+  ['Lemon Rice x2', 'Lemon Rice', 2],
+  ['Order 2 x Lemon Rice under ₹600 in 55 minutes', 'Lemon Rice', 2],
+  ['Order Lemon Rice for 45 minutes under ₹500', 'Lemon Rice', 1],
+]) {
+  test(`Genie preserves portions for "${text}"`, async () => {
+    const client = await user({ budget: 2000, ...overrides });
+    const result = await send(client.token, text);
+    assert.equal(result.kind, 'preview', result.message);
+    const saved = await client.call('view_cart');
+    assert.equal(saved.items.length, 1);
+    assert.ok(saved.items[0].name.toLowerCase().includes(name.toLowerCase()), saved.items[0].name);
+    assert.equal(saved.items[0].quantity, quantity);
+    assert.equal(result.preview.cart.items[0].quantity, quantity);
+    await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  });
+}
+
+for (const invalid of ['zero', '51', '100']) {
+  test(`Genie refuses ${invalid} portions before changing the cart`, async () => {
+    const client = await user({ budget: 10000 });
+    const result = await send(client.token, `Order ${invalid} Lemon Rice`);
+    assert.equal(result.kind, 'unavailable');
+    assert.match(result.message, /1 to 50/);
+    assert.deepEqual((await client.call('view_cart')).items, []);
+    await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  });
+}

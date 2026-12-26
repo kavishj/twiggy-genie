@@ -2,15 +2,22 @@ import express from 'express';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { OAuth2Client } from 'google-auth-library';
 import { CommerceError, createCommerce } from './commerce.mjs';
 import { cities, diets, profileSchema, toolContracts } from './contracts.mjs';
 import { runGenie } from './genie.mjs';
+import { createGenieTracer } from './genie-tracing.mjs';
 import { connectTwiggy, handleMcp } from './mcp.mjs';
+import { requestModel as providerRequest } from './model-provider.mjs';
+import { rememberModelExchange } from './model-context.mjs';
 import { openStore } from './store.mjs';
 
 const credentials = z.object({ email: z.email().max(254), password: z.string().min(10).max(128) });
 const signup = credentials.extend({ profile: profileSchema });
-const chat = z.object({ text: z.string().trim().min(1).max(2000) });
+const chat = z.object({
+  text: z.string().trim().min(1).max(2000),
+  confirmation_id: z.string().uuid().nullable().optional(),
+});
 const assetPath = fileURLToPath(new URL('../public/', import.meta.url));
 
 function rateLimit(max, interval) {
@@ -59,12 +66,20 @@ export async function startServer({
     inputRate: process.env.GENIE_INPUT_USD_PER_MTOK ? Number(process.env.GENIE_INPUT_USD_PER_MTOK) : undefined,
     outputRate: process.env.GENIE_OUTPUT_USD_PER_MTOK ? Number(process.env.GENIE_OUTPUT_USD_PER_MTOK) : undefined,
   },
+  requestModel = providerRequest,
+  mcpFetch,
+  tracer = createGenieTracer({ model: model.model }),
   clock,
 } = {}) {
   const store = openStore(dbPath);
   const commerce = createCommerce(store, clock);
   const app = express();
   const busy = new Set();
+  const mode = model.key ? 'model' : 'rules';
+  let provider;
+  if (mode === 'model') {
+    try { provider = new URL(model.base).hostname; } catch { provider = 'openai-compatible'; }
+  }
   let baseURL;
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY_HOPS) app.set('trust proxy', Number(process.env.TRUST_PROXY_HOPS));
@@ -72,16 +87,31 @@ export async function startServer({
     res.set({
       'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer',
-      'Content-Security-Policy': "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+      'Content-Security-Policy': "default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://accounts.google.com/gsi/; style-src 'self' https://accounts.google.com/gsi/style; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
     });
     if (req.path.startsWith('/api') || req.path === '/mcp') res.set('Cache-Control', 'no-store');
     next();
   });
   app.use(express.json({ limit: '32kb' }));
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/api/config', (_req, res) => res.json({ cities, diets }));
+  app.get('/api/config', (_req, res) => res.json({ cities, diets, googleClientId: process.env.GOOGLE_CLIENT_ID || null }));
 
   const accountLimit = rateLimit(30, 60_000);
+  app.post('/api/auth/google', accountLimit, async (req, res) => {
+    const clientId = process.env.GOOGLE_CLIENT_ID;
+    if (!clientId) throw new CommerceError('GOOGLE_NOT_CONFIGURED', 'Google sign-in is not configured.', 503);
+    const { credential } = z.object({ credential: z.string().min(1).max(10000) }).parse(req.body);
+    let payload;
+    try {
+      payload = (await new OAuth2Client(clientId).verifyIdToken({ idToken: credential, audience: clientId })).getPayload();
+    } catch {
+      throw new CommerceError('INVALID_LOGIN', 'Google sign-in could not be verified.', 401);
+    }
+    if (!payload?.sub) throw new CommerceError('INVALID_LOGIN', 'Google sign-in could not be verified.', 401);
+    const isNew = !store.googleUser(payload.sub);
+    const user = store.createGoogleUser(payload.sub);
+    res.json({ profile: user.profile, token: store.createSession(user.id), isNew });
+  });
   app.post('/api/auth/signup', accountLimit, async (req, res) => {
     const input = signup.parse(req.body);
     const user = await store.createUser(input.profile, input.email.toLowerCase(), input.password);
@@ -171,43 +201,61 @@ export async function startServer({
   }, authenticate, (req, res) => handleMcp(req, res, commerce, store));
 
   app.post('/api/genie/chat', authenticate, async (req, res) => {
-    const { text } = chat.parse(req.body);
+    const { text, confirmation_id: confirmationId } = chat.parse(req.body);
     const id = req.user.id;
     if (busy.has(id)) throw new CommerceError('CHAT_BUSY', 'Wait for Genie to finish responding.', 409);
     busy.add(id);
     openEvents(res);
-    const state = store.conversation(id) ?? {};
+    const state = store.conversation(req.token) ?? {};
+    const metadata = mode === 'model' ? { mode, provider, model: model.model } : { mode };
+    sendEvent(res, 'mode', metadata);
+    const turn = tracer?.startTurn({ mode });
+    const disconnected = new AbortController();
+    res.on('close', () => disconnected.abort());
+    const signal = AbortSignal.any([disconnected.signal, AbortSignal.timeout(35_000)]);
     let client;
+    let status = 'success';
     try {
-      client = await connectTwiggy(`${baseURL}/mcp`, req.token);
-      const emit = (event, data) => sendEvent(res, event, data);
-      const call = async (name, args) => {
+      client = await connectTwiggy(`${baseURL}/mcp`, req.token, { fetch: mcpFetch, signal });
+      const emit = (event, data) => {
+        if (event === 'usage' && data.error) status = 'error';
+        sendEvent(res, event, data);
+      };
+      const call = async (name, args, { verify = false } = {}) => {
+        const requestSignal = verify ? AbortSignal.timeout(3000) : signal;
+        requestSignal.throwIfAborted();
         const traceId = crypto.randomUUID();
         const start = performance.now();
+        const span = turn?.startSpan({ type: 'tool', name });
         emit('tool', { id: traceId, name, status: 'running' });
         try {
-          const result = await client.call(name, args);
+          const result = await client.call(name, args, { timeout: 6000, signal: requestSignal });
+          span?.finish({ status: 'success' });
           emit('tool', { id: traceId, name, status: 'done', ms: Math.round(performance.now() - start) });
           if (name === 'add_to_cart' || name === 'view_cart') emit('cart', result);
           return result;
         } catch (error) {
-          emit('tool', { id: traceId, name, status: 'error', message: error.message });
+          span?.finish({ status: 'error' });
+          const message = error instanceof CommerceError ? error.message : 'Twiggy could not complete that tool call.';
+          emit('tool', { id: traceId, name, status: 'error', message });
           throw error;
         }
       };
-      const result = await runGenie({ text, user: req.user, state, call, emit, model });
-      store.saveConversation(id, state);
-      for (const chunk of result.message.match(/.{1,48}(?:\s|$)|\S+\s*/gs) ?? [result.message]) {
-        emit('text', { text: chunk });
-        await new Promise(resolve => setTimeout(resolve, 10));
-      }
-      emit('result', result);
-    } catch (error) {
-      console.error('Genie chat failure', error);
+      const { streamed, ...result } = await runGenie({
+        text, confirmationId, user: req.user, state, call, emit, model, requestModel, turn, signal,
+      });
+      if (mode === 'model') rememberModelExchange(state, req.user.profile, text, result);
+      store.saveConversation(req.token, state);
+      if (!streamed) emit('text', { text: result.message });
+      emit('result', { ...result, mode });
+    } catch {
+      status = 'error';
+      console.error('Genie chat failure');
       sendEvent(res, 'error', { message: 'Genie could not reach Twiggy. Try again shortly.' });
     } finally {
-      busy.delete(id);
+      turn?.finish({ status });
       await client?.close().catch(console.error);
+      busy.delete(id);
       res.end();
     }
   });

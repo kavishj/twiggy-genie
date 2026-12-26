@@ -36,15 +36,16 @@ export async function handleMcp(req, res, commerce, store) {
   await transport.handleRequest(req, res, req.body);
 }
 
-export async function connectTwiggy(url, token) {
+export async function connectTwiggy(url, token, options) {
   const client = new Client({ name: 'Twiggy Genie', version: '1.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
-  }));
+    fetch: options?.fetch,
+  }), { timeout: 6000, signal: options?.signal });
   return {
     listTools: () => client.listTools(),
-    async call(name, args = {}) {
-      const result = await client.callTool({ name, arguments: args });
+    async call(name, args = {}, options) {
+      const result = await client.callTool({ name, arguments: args }, undefined, options);
       if (result.isError) {
         const raw = result.content.find(content => content.type === 'text')?.text;
         let info;

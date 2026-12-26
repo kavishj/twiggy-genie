@@ -3,58 +3,72 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#fcf9ff">
+  <meta name="theme-color" content="#fbf1e1">
   <title>Twiggy Genie</title>
   <link rel="stylesheet" href="/style.css">
   <script type="module" src="/app.mjs"></script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="header-inner">
-      <a class="brand" href="/" aria-label="Twiggy Genie home"><span class="brand-icon" aria-hidden="true">✦</span>Twiggy <em>Genie</em></a>
-      <div class="account-actions">
-        <span id="delivery-city" class="delivery-city" hidden></span>
-        <button id="profile-button" class="quiet" type="button">Sign in</button>
-      </div>
-    </div>
+  <header class="topbar shell">
+    <a class="identity" href="/" aria-label="Twiggy Genie home">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <strong>Twiggy<span>Genie</span></strong>
+    </a>
+    <nav class="header-actions" aria-label="Account and cart">
+      <a href="#cart" class="quiet cart-link">Cart <span id="mobile-cart-count">0</span></a>
+      <button id="profile-button" class="quiet profile" type="button" aria-haspopup="dialog">
+        <span id="profile-label">Sign in</span>
+      </button>
+    </nav>
   </header>
-  <main class="workspace">
-    <section class="chat" aria-label="Chat with Genie">
-      <div class="conversation" id="conversation" role="log" aria-live="polite" aria-relevant="additions text">
-        <div class="welcome" id="welcome">
-          <span class="welcome-mark" aria-hidden="true">✦</span>
-          <h1>What are you<br><em>craving?</em></h1>
-          <p>Tell Genie what sounds good, your budget, and when you want it.</p>
-          <div class="prompts" aria-label="Try a request">
-            <button type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300 <span aria-hidden="true">↗</span></button>
-            <button type="button" data-prompt="Find Jain food that’s gluten free">Gluten-free Jain options <span aria-hidden="true">↗</span></button>
-            <button type="button" data-prompt="Chicken biryani for two">Biryani for two <span aria-hidden="true">↗</span></button>
+  <main class="workspace shell">
+    <div class="main-column">
+      <section class="chat-panel" aria-labelledby="chat-title">
+        <div class="chat-heading">
+          <div class="intro-copy">
+            <h1 id="chat-title">Just say what you’re <em>hungry for.</em></h1>
+            <p>Tell Genie what you’re craving, what to avoid, or how much you want to spend.</p>
           </div>
+          <img class="intro-image" src="/assets/dosa.webp" alt="Masala dosa served with chutneys" width="1440" height="960">
         </div>
+        <div class="conversation" id="conversation" role="log" aria-live="polite" aria-relevant="additions text" aria-label="Conversation with Genie"></div>
+        <div class="chat-footer">
+          <div class="prompts" id="welcome" aria-label="Try a request">
+            <button class="quiet" type="button" data-prompt="Something spicy and vegetarian under ₹300 in 30 minutes">Spicy veg under ₹300</button>
+            <button class="quiet" type="button" data-prompt="Show me street food">Street food</button>
+            <button class="quiet" type="button" data-prompt="Show me masala dosa options">Masala dosa</button>
+          </div>
+          <form class="composer" id="composer">
+            <label class="sr-only" for="message">Message Genie</label>
+            <input id="message" name="message" placeholder="Try ‘masala dosa under ₹300’" required maxlength="2000" autocomplete="off">
+            <button id="send" class="send" type="submit" aria-label="Send message">↑</button>
+          </form>
+        </div>
+      </section>
+    </div>
+    <aside id="cart" class="cart" aria-labelledby="cart-heading" tabindex="-1">
+      <div class="cart-head">
+        <h2 id="cart-heading">Your cart</h2>
+        <span class="cart-icon"><span class="sr-only">Items in cart</span><span id="cart-count">0</span></span>
       </div>
-      <form class="composer" id="composer">
-        <label class="sr-only" for="message">Message Genie</label>
-        <input id="message" name="message" placeholder="Ask Genie for a dish, a craving, or a budget…" required maxlength="2000" autocomplete="off">
-        <button id="send" type="submit" aria-label="Send message">↑</button>
-      </form>
-    </section>
-    <aside class="receipt" aria-labelledby="cart-heading">
-      <div class="receipt-head"><h2 id="cart-heading">Your cart</h2><span class="cart-count" id="cart-count">0</span></div>
-      <div id="cart-content" class="cart-content" aria-live="polite">
-        <div class="empty-cart"><span aria-hidden="true">♧</span><p>Your cart is empty.</p></div>
+      <p id="cart-status" class="cart-status" role="status" hidden></p>
+      <div id="cart-content" class="cart-content">
+        <p class="empty-cart">Your cart is empty.</p>
       </div>
-      <div class="receipt-total"><span>Total</span><strong id="cart-total">₹0</strong></div>
+      <p id="cart-error" class="error" role="alert" hidden></p>
+      <div class="cart-total"><span>Total</span><strong id="cart-total">₹0</strong></div>
       <button type="button" id="checkout" class="primary" disabled>Review order</button>
       <section id="tracking" class="tracking" aria-live="polite" hidden></section>
     </aside>
   </main>
-  <dialog id="account" aria-labelledby="account-title">
+  <dialog id="account" class="surface" aria-labelledby="account-title">
     <form id="account-form">
       <header class="dialog-head">
         <h2 id="account-title">Sign in</h2>
         <button type="button" id="close-account" class="icon-button" aria-label="Close">×</button>
       </header>
       <div id="credentials">
+        <div id="google-signin"></div>
         <label>Email<input name="email" type="email" autocomplete="email" maxlength="254"></label>
         <label>Password<input name="password" type="password" autocomplete="current-password" minlength="10" maxlength="128"></label>
       </div>
@@ -77,8 +91,5 @@
       <button id="account-toggle" type="button" class="quiet">Create an account</button>
     </form>
   </dialog>
-  <template id="cart-empty-template">
-    <div class="empty-cart"><span aria-hidden="true">♧</span><p>Your cart is empty.</p></div>
-  </template>
 </body>
 </html>
