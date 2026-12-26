@@ -23,30 +23,34 @@ Google sign-in is optional. Set `GOOGLE_CLIENT_ID` to a Google OAuth **Web appli
 
 ## Configure model mode
 
-Genie uses its built-in rules when all inference keys are unset. To enable model mode, copy `.env.example` to `.env` if needed, set the following values and restart the server. Use a provider and model that support streaming and native tool calling on an OpenAI-compatible Chat Completions endpoint. Qwen passed the single-case diagnostic below and is the candidate for the next full eval.
+Genie uses its built-in rules when all inference keys are unset. To enable Gemini, copy `.env.example` to `.env` if needed, set the following values and restart the server. The Gemini API key is separate from the Google sign-in client ID.
+
+```dotenv
+GENIE_GOOGLE_API_KEY=<your Gemini API key>
+GENIE_GOOGLE_MODEL=gemini-3.5-flash-lite
+```
+
+Use an [AI Studio key](https://aistudio.google.com/apikey) and check the [provider's pricing and data terms](https://ai.google.dev/gemini-api/docs/pricing) before enabling it. Each turn can make several requests.
+
+The model can propose a complete meal, adjust quantities, interpret new checkout conditions or ask a follow-up question. Genie checks the proposed dishes against live MCP results, finds a restaurant that can supply the entire meal within budget and saves all the lines in a single cart update. If any line cannot be fulfilled, the cart stays unchanged.
+
+For example, set a Bengaluru profile with a ₹1,200 budget and try “Order two Idli Sambar and one Masala Dosa from Chaat Hub 1.” Then try “Checkout, I can only spend five hundred rupees.” Genie should hold the order. A preview still needs explicit approval. Above ₹2,000 the customer must also acknowledge the total and then approve a fresh preview.
+
+Plain checkout and final approval do not need inference. A checkout request with additional conditions gets a structured model review. If the review fails or leaves a restriction unresolved, checkout stays on hold for clarification. The model can interpret indirect wording but can still miss a condition. Save important dietary restrictions and allergies in the profile for independent checks.
+
+### Optional inference backups
+
+Genie prefers **Gemini → OpenAI-compatible endpoint → NVIDIA NIM**. Providers without a key are skipped. The first configured provider becomes primary. To use Groq as the second choice, set all three Groq variables below. NVIDIA uses a built-in endpoint.
 
 ```dotenv
 GENIE_API_BASE=https://api.groq.com/openai/v1
 GENIE_API_KEY=<your Groq API key>
 GENIE_MODEL=qwen/qwen3.8-27b
-GENIE_INPUT_USD_PER_MTOK=0.80
-GENIE_OUTPUT_USD_PER_MTOK=4.00
+GENIE_NVIDIA_API_KEY=<your NVIDIA API key>
+GENIE_NVIDIA_MODEL=qwen/qwen4-35b-a3b
 ```
 
-Qwen is a preview model on Groq. Confirm that it is available in your project and use its applicable rates when estimating costs. The published free limits for Qwen and GPT-OSS 120B are both 10 requests per minute, 100 requests per day and 8,000 tokens per minute. One Genie turn can make multiple provider requests. Pacing helps with minute limits and does not increase the daily quota. [Qwen model and rates](https://console.groq.com/docs/model/qwen/qwen3.8-27b) · [Groq rate limits](https://console.groq.com/docs/rate-limits)
-
-The model selects eligible Twiggy MCP tools and uses their results to answer in chat. Twiggy validates tool calls, enforces cart restrictions and prepares the authoritative checkout preview. Vague orders get one question with tools disabled. When the customer delegates a constrained meal choice, Genie can prepare a preview as soon as a live search returns a verified match. If the model stops before searching, Genie can run that lookup itself. A preference-only search can retry once without an unsuccessful model-suggested name while preserving the structured filters. The server handles explicit approval and places the order. Orders above ₹2,000 require a high-total acknowledgement and then a separate approval of the refreshed preview.
-
-### Optional inference backups
-
-Genie tries the existing `GENIE_API_KEY` configuration first, then Google, then NVIDIA, skipping entries without a key. The first configured provider becomes primary. Both backup URLs are built in.
-
-| Server variable | Default model | Access |
-| --- | --- | --- |
-| `GENIE_GOOGLE_API_KEY` | `gemini-3.5-flash-lite` | [AI Studio key](https://aistudio.google.com/apikey) · [Free tier and data use](https://ai.google.dev/gemini-api/docs/pricing#gemini-3.5-flash-lite) |
-| `GENIE_NVIDIA_API_KEY` | `qwen/qwen4-35b-a3b` | [NVIDIA Build key and model](https://build.nvidia.com/qwen/qwen4-35b-a3b) · [Development access](https://developer.nvidia.com/nim) |
-
-Set `GENIE_GOOGLE_MODEL` or `GENIE_NVIDIA_MODEL` to override the defaults. The Google sign-in client ID is separate. Every enabled provider may receive recent conversation text, dietary constraints and relevant tool results. Check each provider's data terms, quotas and billing before enabling it for real users. Use synthetic profiles for testing.
+Every enabled provider may receive recent conversation text, dietary constraints and relevant tool results. Check each provider's data terms, quotas and billing before enabling it for real users. Use synthetic profiles for testing.
 
 On HTTP 429, 502, 503 or 504, Genie can continue with the next provider before streaming a reply or attempting a write. It remembers cooldowns across turns in the same process. The last provider can retry one short 429 with a `Retry-After` of up to six seconds. Authentication failures, broken streams and invalid decisions end inference. If a write might have succeeded, Genie checks saved state.
 
@@ -81,24 +85,42 @@ npx mcp-inspector --cli http://127.0.0.1:3000/mcp \
   --header "Authorization: Bearer $TOKEN"
 ```
 
-Local verification with MCP Inspector covered strict tool discovery and an authenticated `get_menu` call for `R007`. The menu returned typed dish data and omitted the injected description.
+Local verification with MCP Inspector covered strict tool discovery and an authenticated `get_menu` call for `R007`. The menu returned typed dish data and omitted the injected description. Discovery marks `restaurant_id` as required on `get_menu`, `confirmation_id` on `place_order` and `order_id` on `cancel_order`. Omit `order_id` on `track_order` to track the latest order.
 
 | Tool | Example arguments |
 | --- | --- |
 | `search_restaurants` | `{"cuisine":"South Indian","veg_only":true,"max_price":300,"min_rating":4,"max_eta_minutes":30,"exclude_allergens":["peanut"]}` |
 | `get_menu` | `{"restaurant_id":"R001"}` |
 | `add_to_cart` | `{"dish_id":"D0001","quantity":1}` |
+| `add_to_cart` (whole meal) | `{"items":[{"dish_id":"D0005","quantity":2},{"dish_id":"D0008","quantity":1}],"max_total":900}` |
 | `view_cart` | `{}` |
 | `preview_order` | `{}` |
 | `place_order` | `{"confirmation_id":"<from-preview>"}` |
 | `track_order` | `{"order_id":"<from-place-order>"}` |
 | `cancel_order` | `{"order_id":"<from-place-order>"}` |
 
-Use `operation: "set"` on `add_to_cart` to change a quantity, including zero to remove an item. Use `"replace"` with `replace_dish_id` to swap an item, or `"clear"` to empty the cart. Pass conversational requirements to the cart write using `diet`, `exclude_allergens`, `max_total` and `max_eta_minutes`. They apply to the whole cart and persist through edits and checkout. A new cart uses the profile's default budget unless the request supplies an explicit total cap.
+Use `operation: "set"` on `add_to_cart` to change a quantity, including zero to remove an item. Use `"replace"` with `replace_dish_id` to swap an item, or `"clear"` to empty the cart. A single add can supply up to 12 lines in `items`. Include `expected_revision` from `view_cart` to reject concurrent changes. Pass conversational requirements to the cart write using `diet`, `exclude_allergens`, `max_total` and `max_eta_minutes`. They apply to the whole cart and persist through edits and checkout. A new cart uses the profile's default budget unless the request supplies an explicit total cap.
 
 Review the cart from `preview_order` and wait for explicit approval before calling `place_order`. Above ₹2,000, show the total and wait for approval, then call `preview_order` with `{"acknowledge_confirmation_id":"<first-preview>"}`. Show the refreshed preview and obtain final approval before using its confirmation ID.
 
+### REST menu filters
+
+The REST menu accepts the [same filters as MCP](ARCHITECTURE.md#tool-identifiers-and-menu-filters) in the query string. Repeat allergen keys or use comma-separated values. Use `true` or `false` for `veg_only`. Invalid filters return HTTP 400.
+
+```sh
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  'http://127.0.0.1:3000/api/restaurants/R001/menu?veg_only=true&max_price=300&max_eta_minutes=60&exclude_allergens=peanut,gluten'
+```
+
 ## Verification
+
+**Gemini-first verification, selected cases only.** The local in-memory server used the live `gemini-3.5-flash-lite` provider. It passed 7/7 selected supplied intents and 2/2 separate smoke cases, with zero detected constraint violations, execution errors or fallback attempts. The seven supplied cases averaged 4.29 MCP calls and 1,845 ms end to end. Cost was unavailable. A full 40-intent score for this revision is still pending.
+
+```sh
+npm run eval -- --mode model --delay-ms 1200 --case 1 --case 3 --case 6 --case 7 --case 8 --case 9 --case 13 --case smoke-quantity --case smoke-paraphrase
+```
+
+For automated tests, a single diagnostic or full runs, use the following commands.
 
 ```sh
 npm test
@@ -109,11 +131,13 @@ npm run eval -- --mode model --delay-ms 20000
 
 The eval runs all 40 dataset intents through Genie and the real MCP endpoint and reports two additional smoke cases separately. The default mode is `rules`. The runner starts an isolated in-memory server by default and uses configured inference keys only in model mode. Set `EVAL_BASE_URL` to use a running test instance in the requested mode, and set `EVAL_TOKEN_KEY` when the instance requires it. The runner checks the mode on every chat turn and requires successful model usage telemetry for a live report.
 
-The single-case command is a quick model diagnostic. Repeat `--case` to select several cases, such as `--case smoke-paraphrase --case smoke-quantity`. For the full Groq run, start with a 20-second pause between chat turns and adjust `--delay-ms` or `EVAL_DELAY_MS` for your account quota. Each turn may make several model requests. The reported latency excludes these pauses.
+The single-case command is a quick model diagnostic. Repeat `--case` to select several cases, such as `--case smoke-paraphrase --case smoke-quantity`. For a full run, adjust `--delay-ms` or `EVAL_DELAY_MS` for your provider quota. Each turn may make several model requests. The reported latency excludes these pauses.
 
 The runner reads the saved cart and orders before the first message and after every turn, including failed chat streams. The scorer uses raw catalogue data and reviewed expectations from [scripts/eval-expectations.mjs](scripts/eval-expectations.mjs). It checks dish quantities, prices, diet, allergens, restaurant availability, address and ETA. It checks the reported ETA against the request cap, the item estimates and catalogue prep times. It also verifies that placement follows approval of the matching preview and that the saved order preserves the reviewed basket.
 
-The report includes end-to-end latency with state reads, MCP tool calls and total model cost across turns. Each case logs provider attempts and outcomes. Any backup attempt labels the run `mixed` with the configured `primary` and affected IDs in `fallbackCases`. For a single-model benchmark, configure only that model’s key. Cost is `null` when any model cost is unknown. To estimate cost from token usage when the provider omits cost, set `GENIE_INPUT_USD_PER_MTOK` and `GENIE_OUTPUT_USD_PER_MTOK` to the provider’s USD rates per million tokens. Google and NVIDIA use their own rate pairs in `.env.example`. They never inherit Groq rates.
+The report includes end-to-end latency with state reads, MCP tool calls and total model cost across turns. Each case logs provider attempts and outcomes. Any backup attempt labels the run `mixed` with the configured `primary` and affected IDs in `fallbackCases`. For a single-model benchmark, configure only that model’s key. Cost is `null` when any model cost is unknown. To estimate Gemini costs from token usage, set `GENIE_GOOGLE_INPUT_USD_PER_MTOK` and `GENIE_GOOGLE_OUTPUT_USD_PER_MTOK` to the model’s USD rates per million tokens. The other providers use their own rate pairs in `.env.example`.
+
+### Historical baselines
 
 | Supplied intents | Rules baseline | Live model (Groq `openai/gpt-oss-120b`) |
 | --- | --- | --- |
@@ -132,7 +156,7 @@ On commit `9342e40`, the Groq `openai/gpt-oss-120b` diagnostic passed intent 1 w
 | Task missed (6) | 1, 6, 9, 16, 17, 23 |
 | Provider unavailable (13) | 5, 7, 8, 10, 12, 13, 14, 15, 19, 20, 21, 24, 26 |
 
-The original response traces and provider HTTP statuses were not retained. The provider errors do not establish how the model would have scored on those cases. The rules baseline in the table is historical. A complete model evaluation on the current code, including Qwen, is pending. To retain per-case output even if you stop a future run, use `npm run eval -- --mode model --delay-ms 20000 2>&1 | Tee-Object -FilePath .local/groq-eval.log` in PowerShell after creating `.local`.
+The original response traces and provider HTTP statuses were not retained. The provider errors do not establish how the model would have scored on those cases. To retain per-case output even if you stop a future run, use `npm run eval -- --mode model --delay-ms 20000 2>&1 | Tee-Object -FilePath .local/model-eval.log` in PowerShell after creating `.local`.
 
 A `qwen/qwen3.8-27b` run of intent 1 passed after the search and rate-limit fixes. It reported 0 constraint violations, 0 execution errors, six MCP calls, 1,998 ms end-to-end latency, and an estimated cost of $0.00624. This single-case diagnostic predates the tool-loop and context changes.
 
@@ -150,19 +174,18 @@ The repository's root Dockerfile packages the web app, commerce API, MCP server 
 
 1. Push the submission branch to GitHub. In [Railway](https://railway.com/new), choose **New Project → Deploy from GitHub Repo**, select the Twiggy repository and use **Add Variables** to stage the service. In **Settings → Source**, select the branch you pushed if it differs from the default. Use the repository root and let Railway run the Dockerfile command. [Railway GitHub deployment guide](https://docs.railway.com/quick-start)
 2. Add a **Volume** on the project canvas, attach it to the Twiggy service and set the mount path to `/var/lib/twiggy`. SQLite will use `/var/lib/twiggy/twiggy.sqlite`. The container checks that the volume is attached before starting on Railway. [Railway volume guide](https://docs.railway.com/volumes)
-3. In the service's **Variables** tab, add the following values. Enter the real Groq key and Google OAuth client ID in Railway. `RAILWAY_RUN_UID` lets the startup script prepare the root-owned volume. It drops to the image's `node` user before the server starts. Keep `EVAL_TOKEN_KEY` unset so the automated evaluator can obtain tokens using the required public contract. [Railway variables](https://docs.railway.com/variables) · [Volume permissions](https://docs.railway.com/volumes#permissions)
+3. In the service's **Variables** tab, add the following values. Enter the real Gemini key and Google OAuth client ID in Railway. `RAILWAY_RUN_UID` lets the startup script prepare the root-owned volume. It drops to the image's `node` user before the server starts. Keep `EVAL_TOKEN_KEY` unset so the automated evaluator can obtain tokens using the required public contract. [Railway variables](https://docs.railway.com/variables) · [Volume permissions](https://docs.railway.com/volumes#permissions)
 
    ```dotenv
    PORT=3000
    RAILWAY_RUN_UID=0
    EVAL_TOKEN_ENABLED=true
-   GENIE_API_BASE=https://api.groq.com/openai/v1
-   GENIE_MODEL=qwen/qwen3.8-27b
-   GENIE_API_KEY=<your Groq key>
+   GENIE_GOOGLE_API_KEY=<your Gemini API key>
+   GENIE_GOOGLE_MODEL=gemini-3.5-flash-lite
    GOOGLE_CLIENT_ID=<your Google OAuth web client ID>
    ```
 
-   To enable [inference backups](#optional-inference-backups), add `GENIE_GOOGLE_API_KEY` or `GENIE_NVIDIA_API_KEY` in the same Railway service.
+   To enable [inference backups](#optional-inference-backups), add the Groq or NVIDIA variables in the same Railway service.
 
 4. In service **Settings**, set the HTTP healthcheck path to `/health`. Deploy the staged changes. Under **Networking → Public Networking**, choose **Generate Domain** and use target port `3000` if prompted. [Railway healthchecks](https://docs.railway.com/deployments/healthchecks) · [Public networking](https://docs.railway.com/networking/public-networking)
 5. Add the exact new `https://…up.railway.app` origin under **Authorized JavaScript origins** for that Web application client in [Google Cloud](https://console.cloud.google.com/auth/clients). Open the Railway URL and confirm that Google sign-in works and Genie shows tool activity while replying.

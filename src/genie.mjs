@@ -35,8 +35,8 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     if (state.allergyQuestion) delete state.allergyQuestion.intent;
   }
 
-  async function preview(excluded = state.allergens ?? [], expectedRevision) {
-    const result = await call('preview_order', blank({ exclude_allergens: excluded, expected_revision: expectedRevision }));
+  async function preview(excluded = state.allergens ?? [], expectedRevision, limits = {}) {
+    const result = await call('preview_order', blank({ ...limits, exclude_allergens: excluded, expected_revision: expectedRevision }));
     const { cart, requires_additional_confirmation: extra } = result;
     state.preview = result;
     const summary = `${cartLine(cart)} from ${cart.restaurant.name}. Total ${rupees(cart.total)}. Estimated delivery in ${cart.eta_minutes} min to ${cart.address}.`;
@@ -54,14 +54,17 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     const acceptedSuggestion = suggested && affirmative(text) && !state.preview;
     if (acceptedSuggestion) {
       delete state.restaurantSuggestion;
-      text = `order from ${suggested}`;
+      // Accepting the correction changes the venue only. Preserve the customer's
+      // original dish, quantity and instructions for the model and its evidence.
+      const correction = state.question?.correction;
+      text = correction?.request ?? `order from ${suggested}`;
     }
     if (affirmative(text)) {
       const previous = state.preview;
       if (!previous || inference && confirmationId !== previous.confirmation_id) return stalePreview();
       if (previous.requires_additional_confirmation) {
         const refreshed = await call('preview_order', {
-          ...allergyLimits(), acknowledge_confirmation_id: previous.confirmation_id,
+          ...combineLimits(state.modelLimits ?? {}, allergyLimits()), acknowledge_confirmation_id: previous.confirmation_id,
         });
         state.preview = refreshed;
         return reply('preview',
@@ -137,7 +140,7 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     if (declined || intent.action === 'decline') return reply('declined', 'Okay, I’ll leave your cart and orders as they are.');
     const pendingEdit = state.cartEdit;
     if (inference) {
-      const request = resolveOrderingRequest({ state, text, intent, acceptedSuggestion });
+      const request = resolveOrderingRequest({ state, text, intent, acceptedSuggestion: acceptedSuggestion && suggested });
       emit('decision', { code: request.goal });
       return await runModelGenie({ text, user, state, request, call, emit, inference, signal, preview });
     }

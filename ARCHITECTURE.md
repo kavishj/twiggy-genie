@@ -5,9 +5,9 @@ flowchart LR
     Browser -->|Chat SSE| Genie
     Genie -->|Streamable HTTP| MCP
     Genie -->|Context and eligible tools| Router[Provider router]
-    Router -->|First configured| Primary[OpenAI-compatible primary]
-    Router -->|Optional| Google[Google Gemini]
-    Router -->|Optional| NVIDIA[NVIDIA NIM]
+    Router -->|1| Google[Google Gemini]
+    Router -->|2| Custom[OpenAI-compatible endpoint]
+    Router -->|3| NVIDIA[NVIDIA NIM]
     Genie -.->|Optional metadata| LangSmith
     External[External MCP client] -->|Bearer token| MCP
     MCP --> Commerce
@@ -27,6 +27,20 @@ The restaurant and dish JSON files preserve the dataset IDs. Search projects str
 A cart mutation validates the entire resulting cart, including previously added items. Additional cart restrictions can tighten diet, allergens, total or ETA. The profile and catalogue are checked again on preview and placement. For allergy checks, commerce combines the dataset's tags with allergen terms in dish names. It declines cart writes when an allergen falls outside the dataset's supported vocabulary. The dataset models listed ingredients and does not provide cross-contact information.
 
 Genie combines profile, cart and request restrictions before suggesting additions or replacements. It uses the strictest diet, all exclusions, and the lowest stated budget and ETA caps. The profile budget is the default until the user states a cap. Browse prices account for dishes already in the cart, and a swap frees the cost of the line it replaces. Commerce uses the same restrictions to check the resulting cart inside the write transaction.
+
+### Tool identifiers and menu filters
+
+The [shared contracts](src/contracts.mjs) define the MCP discovery schemas and validate typed REST arguments. The HTTP boundary converts legacy camelCase identifiers to the public snake_case names before validation. A supplied canonical ID takes precedence. Missing or blank mandatory IDs fail validation before commerce runs.
+
+| Tool | Identifier contract |
+| --- | --- |
+| `get_menu` | Requires `restaurant_id`. |
+| `place_order` | Requires `confirmation_id` from a valid preview. |
+| `cancel_order` | Requires `order_id`. |
+| `track_order` | Omitting `order_id` selects the signed-in user's most recent order. |
+| `add_to_cart` | A single add or set needs `dish_id`. A replacement also needs `replace_dish_id`. A batch needs `dish_id` and `quantity` on each line. Clear needs no dish identifier. |
+
+`GET /api/restaurants/:restaurant_id/menu` takes the restaurant ID from the path. The handler decodes the query string, then validates the result through the same `get_menu` contract as MCP. It accepts `query`, `dish_query`, `cuisine`, `diet`, `veg_only`, `allergens`, `exclude_allergens`, `min_rating`, `max_price`, `max_total`, `max_eta_minutes`, `min_spice_level`, `max_spice_level` and `limit`. Only the allergen lists can repeat or contain comma-separated values. Boolean values accept `true`, `false`, `1` and `0`. Malformed filters, repeated scalar keys and unknown keys return HTTP 400 with `INVALID_INPUT`. Profile constraints still apply.
 
 ## Confirmation and orders
 
@@ -48,17 +62,35 @@ Genie resolves stated allergies before searching or changing the cart. It asks o
 
 [Catalogue lookup](src/model-catalogue.mjs) computes the per-item budget from the retained cart, reconciles filters and keeps the verified candidates. A preference-only query can drop model-suggested text filters once after no matches. Structured constraints remain in force. Unknown exclusions still block the request. Named dishes and restaurants stay bound to the request. The terminal decision offers choices when customer selection is needed and previews only a saved cart.
 
-Genie uses the rules interpreter in a keyless setup. In model mode, [the model loop](src/model-turn.mjs) offers only the tools eligible for the request and accepts one typed tool decision per step, up to seven steps. It rejects a batch or an invalid decision before executing any call from that response. [Genie’s MCP orchestration](src/model-genie.mjs) checks the requested action, dish, restaurant and cart revision. The server resolves quantities from the request, with one portion as the default for adds. New adds need a live catalogue match or an explicit selection of a previously displayed option. Proposed writes use the same commerce validation as direct MCP writes. Checkout tools belong to the server.
+In model mode, [the model loop](src/model-turn.mjs) accepts one typed decision per step, up to seven steps. It rejects parallel tool calls before executing them. Browse results, a definitive inventory miss or an identical repeated lookup can end the loop immediately. The model can include a follow-up question with a search. The existing eight external MCP tools remain available. Three internal decisions translate conversational requests into calls to those tools.
+
+- `prepare_cart` supplies the dishes, portions and excerpts from the customer’s request. [Meal planning](src/meal-plan.mjs) checks those excerpts, explicit counts and named dishes. It intersects live results across the requested lines and reserves the minimum cost of later lines when choosing among variants. A single revision-checked `add_to_cart` transaction validates the resulting quantities, restaurant and combined restrictions before saving. The cart remains unchanged when the full meal cannot be added.
+- `adjust_quantity` expresses an absolute count or a relative change. Genie computes the resulting count from a verified cart line. Ambiguous targets require clarification.
+- `review_cart` interprets additional checkout conditions. Genie merges them with profile, cart and conversation restrictions, checks the basket and passes the limits to `preview_order`. An unresolved condition or interrupted review blocks a plain checkout retry until the customer clarifies. A plain review request and approval of a specific preview need no model decision. Only the server can place an order.
+
+The model receives the catalogue's distinct dish names and cuisines for relevant decisions. These names help it map descriptions to search terms. They carry no availability or pricing authority. Free-text interpretation can still miss a restriction, while the commerce engine enforces all recorded profile and cart constraints independently.
 
 [The context module](src/model-context.mjs) keeps up to four recent user and server reply pairs for the login session, including checkout turns. It masks the saved delivery address in chat text and keeps the latest request and contextual facts outside the system instructions. Each model request carries at most three recent tool exchanges, kept as complete call and result pairs. Pending clarifications, offer selections, and cart restrictions remain server state. They continue to apply even when older tool exchanges leave the model transcript.
 
-Output checks run before rendering. Genie constructs options from tool results that fit the remaining basket budget and restaurant. The model contributes only a validated food preference question, and questions that refer to options require an actual list. The server builds price, ETA, preview, order and tracking messages from commerce data. Tool results leave out catalogue descriptions, and the browser inserts chat text as text nodes. During text-only clarification, a complete validated question can reach the browser while the provider stream is open. The browser reveals validated text word by word. This rendering does not expose unchecked model text as it arrives.
+Output checks run before rendering. Genie constructs options from tool results that fit the remaining basket budget and restaurant. The model can phrase a short clarification in its own words. The server builds price, ETA, preview, order and tracking messages from commerce data. Tool results leave out catalogue descriptions, and the browser inserts chat text as text nodes. During text-only clarification, a complete validated question can reach the browser while the provider stream is open. The browser reveals validated text word by word.
 
 Genie creates a checkout preview on request or after a cart edit. It renders the actual basket and waits for explicit approval. The server owns preview IDs, high-total acknowledgement and placement. It binds approval to the current review and can place a confirmed order without a model call. The browser receives tool activity, cart updates and authoritative checkout results over SSE.
 
 ### Provider routing
 
-`model-routing.mjs` owns the ordered provider list and process-local cooldowns. Each turn starts at the first available provider and moves forward on explicit HTTP 429, 502, 503 or 504 rejections. The router respects Retry-After, defaulting to 30 seconds for quota errors and five seconds for gateway or availability errors. The last provider may retry a 429 once for a short wait. Each decision shares one 12-second deadline across providers. Aborts, malformed replies, interrupted streams and authentication errors stop inference.
+[Provider configuration](src/model-routing.mjs) builds one ordered list at startup. Blank or missing keys remove a provider from the list. The first configured entry is the primary shown in the chat and evaluation metadata. The application uses the keyless interpreter when the list is empty.
+
+| Priority | Provider | Key | Model selection |
+| --- | --- | --- | --- |
+| 1 | Google Gemini | `GENIE_GOOGLE_API_KEY` | `GENIE_GOOGLE_MODEL` defaults to `gemini-3.5-flash-lite` |
+| 2 | OpenAI-compatible endpoint | `GENIE_API_KEY` | `GENIE_API_BASE` and `GENIE_MODEL` select the endpoint and model. The project example uses Groq with `qwen/qwen3.8-27b`. |
+| 3 | NVIDIA NIM | `GENIE_NVIDIA_API_KEY` | `GENIE_NVIDIA_MODEL` defaults to `qwen/qwen4-35b-a3b` |
+
+Each turn starts with the highest-priority configured provider outside its cooldown. A switch moves forward for the rest of that turn. Later turns can use Gemini again when its cooldown expires. This is ordered failover. The router never races providers.
+
+Gemini may omit the streaming index for a single tool call. The adapter assigns index zero only to a lone initial call carrying an ID and function name. It still validates the arguments, rejects ambiguous batches and keeps the provider signature scoped to that provider.
+
+Only HTTP 429, 502, 503 and 504 qualify for fallback. Cooldowns are shared across turns in the server process and honor `Retry-After`. Without a retry hint they last 30 seconds for a quota error and five seconds for temporary gateway or availability errors. The last configured provider may retry a 429 once when the hint is at most six seconds. All attempts for one decision share a 12-second deadline. Aborts, malformed replies, interrupted streams and authentication errors stop inference.
 
 `model-provider.mjs` adapts streaming Chat Completions. `model-context.mjs` pairs calls with results and returns [Gemini tool signatures](https://ai.google.dev/gemini-api/docs/openai) only to the issuing provider within that turn. On a switch the next model receives bounded prior tool results as data. Foreign tool IDs and signatures stay out of its context. The router never replays an MCP operation. The server locks routing before a cart write, preview, placement or cancellation, even when MCP rejects the attempt. A streamed clarification also prevents fallback.
 
@@ -81,4 +113,3 @@ LangSmith tracing is an optional, best-effort export of a turn span and its mode
 | `POST /api/orders/:order_id/cancel` | Cancellation |
 | `GET /api/orders/:order_id/events`, `POST /api/genie/chat` | SSE |
 | `/mcp` | Authenticated stateless Streamable HTTP |
-```

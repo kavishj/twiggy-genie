@@ -40,6 +40,20 @@ function matchDish(text) {
   }
 }
 
+// Collect non-overlapping catalogue mentions, longest first. This is a
+// completeness check for a proposed order, not a quantity or intent parser.
+export function namedDishes(text, restaurant) {
+  let remaining = normalize(text);
+  if (restaurant) remaining = remaining.replace(restaurant.toLowerCase(), '');
+  const names = [];
+  for (const { name, pattern } of dishPatterns) {
+    if (!pattern.test(remaining)) continue;
+    names.push(name);
+    remaining = remaining.replace(new RegExp(pattern, 'gi'), ' ');
+  }
+  return names;
+}
+
 function portionsNear(text, food) {
   if (!food) return undefined;
   const prefix = text.slice(0, food.index);
@@ -82,8 +96,8 @@ export function parseIntent(text) {
     : /\bcancel (?:my |the )?(?:last )?order\b/.test(input) ? 'cancel'
     : /\b(?:empty|clear) (?:the |my )?cart\b/.test(input) ? 'clear'
     : /\b(?:remove|drop)\b/.test(input) ? 'remove'
-    : swap ? 'replace'
     : quantityCommand.test(input) ? 'quantity'
+    : swap ? 'replace'
     : /^(?:show|see|view) (?:my |the )?cart[.! ]*$/.test(input) ? 'view'
     : /\b(?:show me|find|recommend|suggest|options|browse)\b/.test(input)
       && !/\b(?:order|add|get me)\b/.test(input) ? 'browse' : 'order';

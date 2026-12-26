@@ -84,6 +84,58 @@ test('MCP authenticates, exposes schemas, filters menus and omits catalogue inst
   }
 });
 
+test('MCP discovery declares required identifiers and distinguishes conditional cart and latest-order lookups', async () => {
+  const client = await user();
+  const { tools } = await client.listTools();
+  const schemas = Object.fromEntries(tools.map(({ name, inputSchema }) => [name, inputSchema]));
+  for (const [tool, field] of [['get_menu', 'restaurant_id'], ['place_order', 'confirmation_id'], ['cancel_order', 'order_id']]) {
+    assert.deepEqual(schemas[tool].required, [field]);
+    assert.equal(schemas[tool].properties[field].type, 'string');
+    await assert.rejects(client.call(tool, {}), new RegExp(field));
+    await assert.rejects(client.call(tool, { [field]: '  ' }), new RegExp(field));
+  }
+  assert.ok(!schemas.track_order.required?.includes('order_id'));
+  assert.ok(schemas.add_to_cart.anyOf.some(branch => branch.required.includes('replace_dish_id')));
+  assert.ok(schemas.add_to_cart.properties.items.items.required.includes('dish_id'));
+  await rejectsCode(client.call('track_order'), 'ORDER_NOT_FOUND');
+  assert.equal((await client.call('get_menu', { restaurantId: 'R001' })).restaurant.id, 'R001');
+  assert.equal((await client.call('add_to_cart', { operation: 'clear' })).items.length, 0);
+});
+
+test('REST menu query filters match the typed MCP menu and keep profile exclusions', async () => {
+  const client = await user({ diet: 'nonveg', allergens: ['peanut'] });
+  const path = '/api/restaurants/R001/menu';
+  for (const filters of [
+    { max_price: 100, max_eta_minutes: 1, veg_only: true },
+    { max_price: 300, max_eta_minutes: 60, veg_only: true, min_rating: 3.5, limit: 3 },
+    { veg_only: false, dish_query: 'Chettinad Chicken' },
+    { min_spice_level: 2, max_spice_level: 4, max_total: 300, cuisine: 'South Indian' },
+    { diet: 'jain', query: 'Idli' }, { exclude_allergens: ['gluten', 'tree_nut'] },
+  ]) {
+    const res = await request(path + '?' + new URLSearchParams(filters), null, client.token);
+    assert.equal(res.status, 200);
+    const actual = await res.json();
+    assert.deepEqual(actual, await client.call('get_menu', { ...filters, restaurant_id: 'R001' }));
+    assert.ok(actual.dishes.every(dish => !dish.allergens.includes('peanut')));
+    if (filters.max_price === 100) assert.deepEqual(actual.dishes, []);
+    if (filters.veg_only === false) assert.ok(actual.dishes.some(dish => dish.veg_type === 'nonveg'));
+  }
+  const repeated = await request(path + '?exclude_allergens=gluten&exclude_allergens=tree_nut', null, client.token);
+  assert.deepEqual(await repeated.json(), await client.call('get_menu', {
+    restaurant_id: 'R001', exclude_allergens: ['gluten', 'tree_nut'],
+  }));
+});
+
+test('REST menu rejects malformed query values instead of ignoring constraints', async () => {
+  const client = await user();
+  for (const query of ['veg_only=perhaps', 'limit=0', 'min_rating=', 'max_price=5.5',
+    'max_eta_minutes=abc', 'limit=1&limit=2', 'exclude_allergens=soy,,dairy', 'min_spice_level=8']) {
+    const res = await request('/api/restaurants/R001/menu?' + query, null, client.token);
+    assert.equal(res.status, 400, query);
+    assert.equal((await res.json()).code, 'INVALID_INPUT');
+  }
+});
+
 test('meal suggestions follow India time and only show dishes the customer can browse', async t => {
   const originalTime = time;
   t.after(() => { time = originalTime; });
@@ -180,7 +232,7 @@ test('confirmation is per user, expires, is invalidated on edits and can only be
   const a = await user();
   const b = await user();
   await Promise.all([add(a), add(b)]);
-  await rejectsCode(a.call('place_order'), 'INVALID_CONFIRMATION');
+  await assert.rejects(a.call('place_order'), /confirmation_id/);
   const first = await a.call('preview_order');
   const body = { confirmation_id: first.confirmation_id };
   await rejectsCode(b.call('place_order', body), 'INVALID_CONFIRMATION');
@@ -211,6 +263,25 @@ test('confirmation is per user, expires, is invalidated on edits and can only be
   assert.equal((await a.call('track_order', args)).status, 'OUT_FOR_DELIVERY');
   time += 1000;
   assert.equal((await a.call('track_order', args)).status, 'DELIVERED');
+});
+
+test('one atomic add validates all lines, retained quantities, total and revision', async () => {
+  const client = await user();
+  const before = await add(client);
+  const batch = (second, fields = {}) => client.call('add_to_cart', {
+    items: [{ dish_id: 'D0001', quantity: 1 }, { dish_id: second, quantity: 1 }],
+    expected_revision: before.revision, ...fields,
+  });
+  await rejectsCode(batch('D0002'), 'DIET_BLOCKED');
+  await rejectsCode(batch('D0151'), 'MIXED_RESTAURANTS');
+  await rejectsCode(batch('D0010', { exclude_allergens: ['peanut'] }), 'ALLERGEN_BLOCKED');
+  await rejectsCode(batch('D0005', { max_total: 900 }), 'BUDGET_EXCEEDED');
+  await rejectsCode(batch('D9999'), 'DISH_NOT_FOUND');
+  assert.deepEqual(await client.call('view_cart'), before);
+  const updated = await batch('D0005');
+  assert.deepEqual(updated.items.map(i => [i.id,i.quantity]), [['D0001',2],['D0005',1]]);
+  await rejectsCode(batch('D0005'), 'CART_CHANGED');
+  assert.deepEqual(await client.call('view_cart'), updated);
 });
 
 test('high-value checkout needs another preview and supports early cancellation', async () => {

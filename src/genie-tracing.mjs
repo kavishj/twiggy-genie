@@ -8,6 +8,7 @@ const ignoredTurn = { startSpan: () => ignoredSpan, finish() {} };
 
 // Only fixed decisions and counts may cross into traces. Never accept free-form reasons.
 const decisions = new Set([
+  'interpret', 'model_prepare_cart', 'model_review_cart', 'model_adjust_quantity',
   'clarify_first', 'browse', 'choose_for_user', 'specific_order', 'cart_edit', 'checkout', 'lookup',
   'model_text', 'normalized_search', 'corrected_model_filter', 'required_search', 'retry_search', 'search_filters', 'matches',
   'verified_selection', 'no_matches', 'need_selection', 'guard_rejected', 'invalid_decision',

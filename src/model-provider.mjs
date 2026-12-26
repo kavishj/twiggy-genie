@@ -111,7 +111,12 @@ async function readCompletion(body, hasTools, onText, google) {
     if (delta.function_call != null) throw malformed('Model returned an unsupported function call.');
     if (delta.tool_calls != null) {
       if (!hasTools || !Array.isArray(delta.tool_calls)) throw malformed('Model returned an invalid tool call.');
-      for (const part of delta.tool_calls) appendToolCall(calls, part, google);
+      for (const part of delta.tool_calls) {
+        // Gemini sends a single call with its ID and signature but no index.
+        const singleton = google && part?.index == null && delta.tool_calls.length === 1
+          && !calls.size && part?.id && part.function?.name;
+        appendToolCall(calls, singleton ? { ...part, index: 0 } : part, google);
+      }
     }
     if (delta.content != null && typeof delta.content !== 'string') throw malformed('Model returned invalid text.');
     if (delta.content) {

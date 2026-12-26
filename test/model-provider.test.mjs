@@ -48,6 +48,19 @@ function choice(delta, finish_reason = null) {
 
 const done = 'data: [DONE]\r\n\r\n';
 
+test('configured providers prefer Gemini, then the custom endpoint, then NVIDIA, skipping missing keys', () => {
+  const env = {
+    GENIE_GOOGLE_API_KEY: 'g', GENIE_GOOGLE_MODEL: 'google-model',
+    GENIE_API_KEY: 'q', GENIE_API_BASE: 'https://api.groq.com/openai/v1', GENIE_MODEL: 'custom-model',
+    GENIE_NVIDIA_API_KEY: 'n', GENIE_NVIDIA_MODEL: 'nvidia-model',
+  };
+  const names = overrides => configuredModels({ ...env, ...overrides }).map(item => item.model);
+  assert.deepEqual(names({}), ['google-model', 'custom-model', 'nvidia-model']);
+  assert.deepEqual(names({ GENIE_GOOGLE_API_KEY: '  ' }), ['custom-model', 'nvidia-model']);
+  assert.deepEqual(names({ GENIE_API_KEY: '' }), ['google-model', 'nvidia-model']);
+  assert.deepEqual(configuredModels({}), []);
+});
+
 test('Google and NVIDIA isolate credentials, streamed tool metadata and pricing', async t => {
   const models = configuredModels({
     GENIE_API_KEY: ' ', GENIE_INPUT_USD_PER_MTOK: '5', GENIE_OUTPUT_USD_PER_MTOK: '10',
@@ -76,6 +89,22 @@ test('Google and NVIDIA isolate credentials, streamed tool metadata and pricing'
 });
 
 const decision = () => ({ messages: () => messages, tools, signal: AbortSignal.timeout(3000), validate: value => value });
+
+test('Gemini can omit the index of one complete tool call, never infer ambiguous batches', async t => {
+  const [google, other] = configuredModels({ GENIE_GOOGLE_API_KEY: 'test', GENIE_NVIDIA_API_KEY: 'test' });
+  const call = { id: 'one', type: 'function', function: { name: 'get_menu', arguments: '{"restaurant_id":"R001"}' },
+    extra_content: { google: { thought_signature: 'signature' } } };
+  let tool_calls = [call];
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    choice({ role:'assistant', tool_calls }) + choice({ role:'assistant' }, 'stop') + done,
+    { headers: { 'Content-Type': 'text/event-stream' } }));
+  const result = await requestModel({ model: google, messages, tools });
+  assert.equal(result.toolCalls[0].signature, 'signature');
+  assert.equal(result.toolCalls[0].arguments, call.function.arguments);
+  await assert.rejects(requestModel({ model: other, messages, tools }), { code: 'invalid_stream' });
+  tool_calls = [call, { ...call, id:'two' }];
+  await assert.rejects(requestModel({ model: google, messages, tools }), { code: 'invalid_stream' });
+});
 
 test('temporary HTTP errors cool down the primary across turns and retry it after expiry', async t => {
   const models = configuredModels({ GENIE_GOOGLE_API_KEY: 'test', GENIE_NVIDIA_API_KEY: 'test' });

@@ -108,6 +108,24 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
     requireThat(restaurant, 'RESTAURANT_NOT_FOUND', 'Restaurant not found.', 404);
     return { restaurant, dishes: filteredMenu(user, restaurant, input).slice(0, input.limit ?? 25) };
   }
+  function editLine(next, input) {
+    const id = input.dish_id ?? input.dishId;
+    requireThat(dishes.has(id), 'DISH_NOT_FOUND', 'Dish not found.', 404);
+    let fallback = 1;
+    if (input.operation === 'replace') {
+      const replaced = next.items.find(item => item.id === input.replace_dish_id);
+      requireThat(replaced, 'ITEM_NOT_FOUND', 'The item to replace is not in your cart.', 404);
+      fallback = replaced.quantity;
+      next.items = next.items.filter(item => item.id !== replaced.id);
+    }
+    const requested = input.quantity ?? fallback;
+    const existing = next.items.find(item => item.id === id);
+    const quantity = requested + (input.operation === 'set' ? 0 : existing?.quantity ?? 0);
+    requireThat(quantity <= maxCartQuantity && (requested > 0 || input.operation === 'set'),
+      'INVALID_QUANTITY', `Choose a quantity from 1 to ${maxCartQuantity}, or set it to zero to remove an item.`);
+    next.items = next.items.filter(item => item.id !== id);
+    if (quantity) next.items.push({ id, quantity });
+  }
   function edit(user, input) {
     return store.transaction(() => {
       const old = state(user);
@@ -116,23 +134,12 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
       const next = input.operation === 'clear' ? emptyCart() : {
         revision: randomUUID(), items: [...old.items], limits: combineLimits(old.limits, input),
       };
+      if (input.items) {
+        requireThat(input.operation === 'add' && !input.dish_id && !input.dishId
+          && !input.replace_dish_id && input.quantity === undefined, 'INVALID_INPUT', 'Submit a single add or an items list.');
+        for (const item of input.items) editLine(next, { ...item, operation: 'add' });
+      } else if (input.operation !== 'clear') editLine(next, input);
       if (input.operation !== 'clear') {
-        const id = input.dish_id ?? input.dishId;
-        const dish = dishes.get(id);
-        requireThat(dish, 'DISH_NOT_FOUND', 'Dish not found.', 404);
-        const existing = next.items.find(item => item.id === id);
-        const replaced = next.items.find(item => item.id === input.replace_dish_id);
-        if (input.operation === 'replace') {
-          requireThat(replaced, 'ITEM_NOT_FOUND', 'The item to replace is not in your cart.', 404);
-          next.items = next.items.filter(item => item.id !== replaced.id);
-        }
-        const requested = input.quantity ?? replaced?.quantity ?? 1;
-        const addsToExisting = input.operation === 'add' || (input.operation === 'replace' && replaced.id !== id);
-        const quantity = requested + (addsToExisting ? existing?.quantity ?? 0 : 0);
-        requireThat(quantity <= maxCartQuantity && (requested > 0 || input.operation === 'set'),
-          'INVALID_QUANTITY', `Choose a quantity from 1 to ${maxCartQuantity}, or set it to zero to remove an item.`);
-        next.items = next.items.filter(item => item.id !== id);
-        if (quantity) next.items.push({ id, quantity });
         requireThat(new Set(next.items.map(item => dishes.get(item.id).restaurant_id)).size <= 1,
           'MIXED_RESTAURANTS', 'Order from one restaurant per cart. Remove the other items first.', 409);
         if (!next.items.length) next.limits = emptyCart().limits;

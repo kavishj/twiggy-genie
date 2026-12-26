@@ -1,5 +1,5 @@
-import { CommerceError } from './commerce.mjs';
-import { maxCartQuantity } from './contracts.mjs';
+import { CommerceError, dishNames, cuisines } from './commerce.mjs';
+import { allergenPatterns, canonicalAllergens, maxCartQuantity } from './contracts.mjs';
 import { cartChangedQuestion, resolveCartEdit } from './cart-edit.mjs';
 import {
   cartViolation, combineLimits, effectiveLimits, limitsFromIntent,
@@ -7,6 +7,9 @@ import {
 import { createCatalogue, publicDish } from './model-catalogue.mjs';
 import { modelTranscript } from './model-context.mjs';
 import { createModelTurn } from './model-turn.mjs';
+import { namedDishes } from './intent.mjs';
+import { quoted, resolveMeal } from './meal-plan.mjs';
+import { plainCheckout } from './ordering-request.mjs';
 
 const reply = (kind, message, data = {}) => ({ kind, message, ...data });
 const rupees = value => `₹${value.toLocaleString('en-IN')}`;
@@ -17,22 +20,18 @@ const checked = (condition, code, message) => {
   if (!condition) throw new CommerceError(code, message);
 };
 const knownRejection = error => error instanceof CommerceError && !['INTERNAL_ERROR', 'TOOL_ERROR'].includes(error.code);
-const foodPreference = '(?:dish|cuisine|restaurant|food|meal|item|option|spice level|flavou?r)';
-const choices = new RegExp(`^(?:what|which) (?:(?:kind|type) of )?${foodPreference} (?:would you like|do you prefer|sounds good)(?: today)?\\?$`, 'i');
-const generalQuestions = [choices,
-  /^(?:what (?:sounds good|would you like|are you in the mood for)|which (?:one|of these) would you like)(?: today)?\?$/i,
-  /^(?:would you like (?:to try )?(?:another|a different) (?:dish|cuisine|restaurant|option)|how many portions would you like)\?$/i,
-];
-
 function safeQuestion(text, hasOptions = false) {
   const candidate = text.trim();
+  if (!candidate.endsWith('?') || candidate.length > 200 || /[.?!\n:₹\d]/u.test(candidate.slice(0, -1))) return null;
+  if (/\b(?:placed|confirmed|paid|cancelled|ordered|approved|added|removed|delivered|checkout|payment|password|allergen.free)\b/i.test(candidate)) return null;
   if (!hasOptions && /^which (?:one|of these)\b/i.test(candidate)) return null;
-  return generalQuestions.some(pattern => pattern.test(candidate)) ? candidate : null;
+  return candidate;
 }
 
 export async function runModelGenie({ text, request, user, state, call, emit, inference, signal, preview }) {
   const { intent, browse, chosen, ambiguous, checkout, canAdd, goal, pendingEdit } = request;
-  const delegated = goal === 'choose_for_user';
+  let delegated = goal === 'choose_for_user';
+  const mentions = namedDishes(text, intent.restaurant);
   state.modelLimits = combineLimits(state.modelLimits ?? {}, limitsFromIntent(intent));
   state.modelRating = Math.max(state.modelRating ?? 0, intent.rating ?? 0);
   if (ambiguous) {
@@ -44,13 +43,18 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
   if (!browse && (pendingEdit || ['quantity', 'replace', 'remove'].includes(intent.action))) {
     cart = await readCart();
     edit = resolveCartEdit(cart, intent, text, pendingEdit);
-    if (edit?.question) {
+    if (edit?.pending?.missing === 'quantity' && edit.pending !== pendingEdit) {
+      // A target is already unambiguous. Let the model resolve an unfamiliar
+      // count or a relative edit without inferring a default quantity.
+      state.cartEdit = edit.pending;
+      edit = { target: cart.items.find(item => item.id === edit.pending.targetId), intent: edit.pending.intent };
+    } else if (edit?.question) {
       state.cartEdit = edit.pending;
       return reply('clarification', edit.question);
     }
   }
   const command = edit?.intent ?? intent;
-  const chatLimits = combineLimits(state.modelLimits, limitsFromIntent(command));
+  let chatLimits = combineLimits(state.modelLimits, limitsFromIntent(command));
   const minRating = Math.max(state.modelRating, command.rating ?? 0);
   const allowedOrderId = intent.orderId;
   const catalogue = createCatalogue({
@@ -58,17 +62,21 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
   });
   const behavior = clean({
     goal,
-    browse_only: browse, cart_add_requested: canAdd,
+    browse_only: browse, cart_add_requested: goal === 'interpret' ? undefined : canAdd,
+    catalogue_names: !checkout && !delegated && !edit && intent.action === 'order' ? { dishes: dishNames, cuisines } : undefined,
     requested_dish: intent.dish, requested_restaurant: intent.restaurant,
+    verified_restaurant_id: request.correctedVenue,
     requested_quantity: intent.quantity,
+    named_dishes: mentions.length ? mentions : undefined,
     selected_option: chosen?.dish.id,
     selected_dish: chosen && publicDish(chosen.dish),
     cart_edit: edit && clean({ action: command.action, dish_id: edit.target.id, quantity: command.quantity,
       replacement: command.dish, restaurant_id: edit.target.restaurant_id, spice_level: edit.target.spice_level }),
   });
   const transcript = modelTranscript({ state, profile: user.profile, text, facts: behavior });
-  const loop = createModelTurn({ transcript, inference, signal, emit, action: intent.action,
-    browse, delegated, cartEdit: !delegated && Boolean(canAdd || edit || intent.action === 'clear') });
+  const loop = createModelTurn({ transcript, inference, signal, emit, action: command.action,
+    findVenue: canAdd && intent.restaurant && !intent.dish && !request.correctedVenue && !edit,
+    browse, delegated, checkout, chosen, cartEdit: !delegated && Boolean(canAdd || edit || intent.action === 'clear') });
   let failure;
   let rejectedWrite;
   let attemptedWrite;
@@ -76,12 +84,60 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
   let tracked;
   let consultedTool = false;
   let lookupInput;
+  const lookups = new Set();
 
   async function search(name, input) {
     cart ??= await readCart();
-    const result = await catalogue.search(cart, name, input);
-    lookupInput = input;
+    const { question, choose_for_me, ...filters } = input;
+    if (choose_for_me && canAdd && !edit && !command.dish && !chosen) delegated = true;
+    const signature = JSON.stringify([name, filters]);
+    if (lookups.has(signature)) return;
+    lookups.add(signature);
+    const result = await catalogue.search(cart, name, filters);
+    lookupInput = filters;
     return result;
+  }
+
+  async function save(args) {
+    signal.throwIfAborted();
+    checked(!state.pendingReview, 'UNRESOLVED_REVIEW', 'Please clarify your checkout conditions before editing the cart.');
+    attemptedWrite = { name: 'add_to_cart' };
+    try {
+      savedCart = await call('add_to_cart', clean({ ...args, expected_revision: cart.revision }));
+    } catch (error) {
+      if (knownRejection(error)) attemptedWrite = undefined;
+      throw error;
+    }
+  }
+
+  async function prepare(input) {
+    if (!canAdd && key(text) === key(intent.dish ?? '')) {
+      return reply('clarification', 'Would you like to see options or add this dish to your cart?');
+    }
+    cart ??= await readCart();
+    const limits = catalogue.guardedLimits(cart, input);
+    const plan = await resolveMeal({ input, text, command, mentions, cart, profile: user.profile,
+      limits, minRating, call });
+    if (plan.question) return reply('clarification', plan.question);
+    await save({ ...limits, operation: 'add', items: plan.items });
+    return terminal('');
+  }
+
+  async function adjust(input) {
+    cart ??= await readCart();
+    const target = edit?.target ?? (cart.items.length === 1 ? cart.items[0] : null);
+    if (!target || (input.dish_id && target.id !== input.dish_id) || !quoted(text, input.source)
+      || (command.dish && !key(target.name).includes(key(command.dish)))) {
+      return reply('clarification', 'Which cart item and quantity should I change?');
+    }
+    const count = input.quantity;
+    const quantity = { set: count, add: target.quantity + count, subtract: target.quantity - count,
+      multiply: target.quantity * count }[input.mode];
+    if (quantity < 1 || quantity > maxCartQuantity || (command.quantity && command.quantity !== quantity)) {
+      return reply('clarification', 'How many portions should there be in total?');
+    }
+    await save({ ...catalogue.guardedLimits(cart, input), operation: 'set', dish_id: target.id, quantity });
+    return terminal('');
   }
 
   async function writeCart(input) {
@@ -91,10 +147,10 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
       : intent.action === 'clear' ? 'clear' : canAdd ? 'add' : null;
     checked(!browse && operation === expected, 'EDIT_NOT_REQUESTED', 'That cart change was not requested.');
     const limits = catalogue.guardedLimits(cart, input);
-    let args = { ...limits, operation, expected_revision: cart.revision };
+    let args = { ...limits, operation };
     if (operation === 'set') {
       const quantity = command.action === 'remove' ? 0 : command.quantity;
-      checked(input.dish_id === edit.target.id && (input.quantity === undefined || input.quantity === quantity),
+      checked(quantity !== undefined && input.dish_id === edit.target.id && (input.quantity === undefined || input.quantity === quantity),
         'WRONG_TARGET', 'Review the requested item and quantity before trying again.');
       args = { ...args, dish_id: edit.target.id, quantity };
     }
@@ -119,14 +175,7 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
       }
       args = { ...args, dish_id: dish.id, quantity };
     }
-    signal.throwIfAborted();
-    attemptedWrite = { name: 'add_to_cart' };
-    try {
-      savedCart = await call('add_to_cart', clean(args));
-    } catch (error) {
-      if (knownRejection(error)) attemptedWrite = undefined;
-      throw error;
-    }
+    await save(args);
   }
 
   async function previewCart() {
@@ -136,9 +185,42 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
     const limits = effectiveLimits(user.profile, combineLimits(reviewed.limits, chatLimits));
     const violation = cartViolation(reviewed.items, reviewed.total, reviewed.eta_minutes, limits);
     if (violation) throw new CommerceError(violation.code, violation.message);
-    const result = await preview(limits.exclude_allergens, reviewed.revision);
+    const result = await preview(limits.exclude_allergens, reviewed.revision, limits);
     delete state.modelOptions;
     return result;
+  }
+
+  async function reviewCheckout(proposed) {
+    const ask = () => reply('clarification', 'Which dietary restrictions, exclusions or spending limit should I apply before checkout?');
+    if (!proposed && plainCheckout(text, user.profile.address)) return state.pendingReview ? ask() : previewCart();
+    // A conditional checkout must never silently become an unconditional one,
+    // even if inference times out and the customer retries the checkout button.
+    state.pendingReview = true;
+    const decision = proposed ? { action: proposed } : await loop.decide();
+    const { action } = decision;
+    if (!action) {
+      const question = safeQuestion(decision.text);
+      return question ? reply('clarification', question) : ask();
+    }
+    const input = action.input;
+    if (!input.diet && !input.max_total && !input.max_eta_minutes && !input.exclude_allergens?.length) return ask();
+    try {
+      chatLimits = catalogue.guardedLimits(null, input);
+    } catch (error) {
+      if (error.code === 'ALLERGEN_UNVERIFIED') {
+        // Keep every understood restriction when another ingredient still
+        // needs clarification. Unknown terms keep checkout on hold.
+        const known = canonicalAllergens(input.exclude_allergens ?? [])
+          .filter(code => Object.hasOwn(allergenPatterns, code));
+        state.modelLimits = catalogue.guardedLimits(null, { ...input, exclude_allergens: known });
+        return reply('clarification', error.message);
+      }
+      throw error;
+    }
+    state.modelLimits = chatLimits;
+    if (input.uncertain) return ask();
+    delete state.pendingReview;
+    return previewCart();
   }
 
   async function terminal(question, streamed = false) {
@@ -198,23 +280,34 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
   }
 
   try {
-    if (checkout) return await previewCart();
+    if (checkout) return await reviewCheckout();
     if ((canAdd || edit) && command.quantity !== undefined
       && (!Number.isSafeInteger(command.quantity) || command.quantity < 1 || command.quantity > maxCartQuantity)) {
       return reply('unavailable', `Choose a quantity from 1 to ${maxCartQuantity} portions.`);
     }
     if (goal === 'clarify_first') return await askQuestion();
+    if (request.correctedVenue && delegated) {
+      await search('get_menu', { restaurant_id: request.correctedVenue });
+      consultedTool = true;
+      return await terminal('');
+    }
     while (true) {
       const decision = await loop.decide();
-      if (!decision.action) {
-        if (safeQuestion(decision.text, catalogue.offered.length > 0) || catalogue.searched || rejectedWrite || request.searchable) return await terminal(decision.text);
-        return await askQuestion();
-      }
+      if (!decision.action) return await terminal(decision.text);
       const { name, input } = decision.action;
       signal.throwIfAborted();
+      if (name === 'review_cart') return await reviewCheckout(decision.action);
+      if (name === 'prepare_cart') return await prepare(input);
+      if (name === 'adjust_quantity') return await adjust(input);
+      if (canAdd && !edit && mentions.length > 1) {
+        return reply('clarification', 'Which dishes and quantities should I include together?');
+      }
       let result;
       try {
-        if (name === 'search_restaurants' || name === 'get_menu') result = await search(name, input);
+        if (name === 'search_restaurants' || name === 'get_menu') {
+          result = await search(name, input);
+          if (!result) return await terminal(input.question ?? '');
+        }
         if (name === 'add_to_cart') await writeCart(input);
         if (name === 'view_cart') {
           cart = await readCart();
@@ -258,10 +351,19 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
       if (delegated && catalogue.offered.length) return await terminal('');
       const restaurantSuggestion = catalogue.suggestion;
       if (restaurantSuggestion) {
-        state.question = { ...intent, restaurant: undefined };
-        state.restaurantSuggestion = restaurantSuggestion;
-        const message = `I couldn’t find ${intent.restaurant}. Did you mean ${restaurantSuggestion}?`;
+        const { id, name } = restaurantSuggestion;
+        const index = text.toLowerCase().indexOf(intent.restaurant.toLowerCase());
+        const request = index < 0 ? text : text.slice(0, index) + name + text.slice(index + intent.restaurant.length);
+        state.question = { ...intent, restaurant: undefined, correction: { request, id, choose: delegated } };
+        state.restaurantSuggestion = name;
+        const message = `I couldn’t find ${intent.restaurant}. Did you mean ${name}?`;
         return reply('clarification', message);
+      }
+      // Browse results and definitive inventory misses need no second turn
+      // just to repeat or paraphrase data the server already has.
+      if (result && !result.error && catalogue.searched && !edit) {
+        if (goal === 'browse' || goal === 'interpret') return await terminal(input.question ?? '');
+        if (!catalogue.offered.length && (delegated || command.dish || command.restaurant)) return await terminal('');
       }
       transcript.record(decision, result);
     }

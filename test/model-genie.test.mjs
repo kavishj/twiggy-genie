@@ -13,7 +13,7 @@ const choose = (name, args = {}) => ({ text: '', toolCalls: [
 ], usage });
 const say = text => ({ text, toolCalls: [], usage });
 const backups = configuredModels({
-  GENIE_API_BASE: 'https://api.groq.com/openai/v1', GENIE_API_KEY: 'fixture-primary', GENIE_MODEL: 'primary',
+  GENIE_API_BASE: 'https://api.groq.com/openai/v1', GENIE_API_KEY: 'fixture-groq', GENIE_MODEL: 'groq',
   GENIE_GOOGLE_API_KEY: 'fixture-google', GENIE_NVIDIA_API_KEY: 'fixture-nvidia',
 });
 function rateLimited() {
@@ -177,7 +177,7 @@ test('A vague request asks exactly one question without letting the model search
 test('Redundant model exclusions preserve confirmed constraints while unknown ones still block', async t => {
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'vegetarian dinner', exclude_allergens: ['dairy', 'lactose'] }),
-    say('Here are options.'), choose('search_restaurants', { exclude_allergens: ['sesame'] }),
+    choose('search_restaurants', { exclude_allergens: ['sesame'] }),
   ]);
   const client = await user({ city: 'Mumbai', allergens: ['dairy'] });
   const { result } = await client.chat('A vegetarian dinner without dairy under 350');
@@ -236,12 +236,12 @@ test('An early text response on a delegated request still requires a live search
 });
 
 test('Browsing shows a model-written question beside verified options', async t => {
-  const { user } = await fixture(t, [
-    choose('search_restaurants', { dish_query: 'Idli Sambar' }),
-    say('Which of these would you like?'),
+  const { user, requests } = await fixture(t, [
+    choose('search_restaurants', { dish_query: 'Idli Sambar', question: 'Which of these would you like?' }),
   ]);
   const client = await user();
   const { result, events } = await client.chat('What idli options do you have?');
+  assert.equal(requests.length, 1);
   assert.equal(result.kind, 'options');
   assert.equal(events.find(event => event.type === 'text').data.text, result.message);
   assert.match(result.message, /Which of these would you like\?/);
@@ -471,7 +471,7 @@ test('Fallback preserves read evidence, keeps Gemini signatures private and save
   const search = choose('search_restaurants', { dish_query: 'Idli Sambar' });
   search.toolCalls[0].signature = 'private-signature';
   const { user, requests } = await fixture(t, [
-    rateLimited, search, rateLimited, choose('add_to_cart', idli), say('What dish would you like?'),
+    search, rateLimited, rateLimited, choose('add_to_cart', idli), say('What dish would you like?'),
   ], { models: backups });
   const client = await user();
   const { result, events } = await client.chat('Add Idli Sambar');
@@ -482,13 +482,14 @@ test('Fallback preserves read evidence, keeps Gemini signatures private and save
   const reported = events.find(event => event.type === 'usage').data;
   assert.equal(reported.cost, 0.008);
   assert.deepEqual(reported.attempts.map(step => [step.provider, step.status]), [
-    ['api.groq.com', 'rate_limit'], ['generativelanguage.googleapis.com', 'success'],
-    ['generativelanguage.googleapis.com', 'rate_limit'], ['integrate.api.nvidia.com', 'success'],
+    ['generativelanguage.googleapis.com', 'success'], ['generativelanguage.googleapis.com', 'rate_limit'],
+    ['api.groq.com', 'rate_limit'], ['integrate.api.nvidia.com', 'success'],
   ]);
-  assert.equal(requests[2].messages.at(-2).tool_calls[0].extra_content.google.thought_signature, 'private-signature');
+  assert.equal(requests[1].messages.at(-2).tool_calls[0].extra_content.google.thought_signature, 'private-signature');
+  assert.doesNotMatch(JSON.stringify(requests[2].messages), /private-signature|call_search_restaurants/);
   assert.doesNotMatch(JSON.stringify(requests[3].messages), /private-signature|call_search_restaurants/);
   assert.match(requests[3].messages.at(-1).content, /D0013/);
-  assert.doesNotMatch(JSON.stringify(events), /private-signature|fixture-google|fixture-nvidia|fixture-primary|private diagnostic/);
+  assert.doesNotMatch(JSON.stringify(events), /private-signature|fixture-google|fixture-nvidia|fixture-groq|private diagnostic/);
   const other = await user();
   await other.chat('I want lunch');
   assert.equal(requests[4].model.key, 'fixture-nvidia');
@@ -513,7 +514,7 @@ test('A rejected MCP write locks the provider even if the next decision hits a q
   const original = await client.add(idli);
   const { events } = await client.chat('Make it two');
   assert.equal(events.find(event => event.type === 'usage').data.error, 'MODEL_RATE_LIMIT');
-  assert.deepEqual(requests.map(request => request.model.model), ['primary', 'primary']);
+  assert.deepEqual(requests.map(request => request.model.model), ['gemini-3.5-flash-lite', 'gemini-3.5-flash-lite']);
   assert.equal(requests[1].allowRetry, false);
   assert.deepEqual(await client.cart(), original);
 });
@@ -587,16 +588,12 @@ test('A follow-up can order the first offered dish while preserving its explicit
   let firstDishId;
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
-    ({ messages }) => {
-      const { restaurants } = JSON.parse(messages.findLast(message => message.role === 'tool').content);
-      firstDishId = restaurants[0].matching_dishes[0].id;
-      return say('Which of these would you like?');
-    },
     () => choose('add_to_cart', { dish_id: firstDishId, max_total: 800 }),
   ]);
   const client = await user();
   const offered = await client.chat('Show me Idli Sambar under ₹450');
   assert.equal(offered.result.kind, 'options', offered.result.message);
+  firstDishId = offered.result.options[0].dish.id;
   assert.deepEqual((await client.cart()).items, []);
   const selected = await client.chat('The first one, please');
   assert.equal(selected.result.kind, 'preview', selected.result.message);
@@ -613,11 +610,6 @@ test('Disconnecting during the cart read for an offered selection prevents the w
   let firstDishId;
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
-    ({ messages }) => {
-      firstDishId = JSON.parse(messages.findLast(message => message.role === 'tool').content)
-        .restaurants[0].matching_dishes[0].id;
-      return say('Which of these would you like?');
-    },
     ({ signal }) => {
       signal.addEventListener('abort', () => disconnected.resolve(), { once: true });
       return choose('add_to_cart', { dish_id: firstDishId });
@@ -636,7 +628,9 @@ test('Disconnecting during the cart read for an offered selection prevents the w
     },
   });
   const client = await user();
-  assert.equal((await client.chat('Show me Idli Sambar')).result.kind, 'options');
+  const { result: options } = await client.chat('Show me Idli Sambar');
+  assert.equal(options.kind, 'options');
+  firstDishId = options.options[0].dish.id;
   const controller = new AbortController();
   pauseRead = true;
   await client.openChat('The first one, please', undefined, controller.signal);
@@ -663,29 +657,19 @@ test('Disconnecting during the cart read for an offered selection prevents the w
 test('An independent add requires a live lookup and enforces rating filters', async t => {
   const { user } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
-    say('Which of these would you like?'),
     choose('search_restaurants', { dish_query: 'Idli Sambar', min_rating: 3 }),
-    ({ messages }) => {
-      assert.deepEqual(JSON.parse(messages.findLast(message => message.role === 'tool').content).restaurants, []);
-      return choose('get_menu', { restaurant_id: 'R001', dish_query: 'Idli Sambar' });
-    },
-    ({ messages }) => {
-      assert.deepEqual(JSON.parse(messages.findLast(message => message.role === 'tool').content).dishes, []);
-      return choose('add_to_cart', idli);
-    },
-    say('Would you like another dish?'),
   ]);
   const client = await user();
   assert.equal((await client.chat('Show me Idli Sambar')).result.kind, 'options');
   const { events, result } = await client.chat('Add Idli Sambar, 4.8 stars or higher');
   assert.equal(result.kind, 'unavailable');
-  assert.match(result.message, /live menu/i);
+  assert.match(result.message, /couldn’t find/i);
   assert.ok(!events.some(event => event.type === 'tool' && event.data.name === 'add_to_cart'));
   assert.deepEqual((await client.cart()).items, []);
 });
 
 test('Provider context keeps recent tool exchanges paired and remembers a redacted checkout', async t => {
-  const steps = Array.from({ length: 4 }, () => choose('search_restaurants', { dish_query: 'Idli Sambar' }));
+  const steps = Array.from({ length: 4 }, (_, i) => choose('search_restaurants', { dish_query: 'Idli Sambar', limit: i + 1 }));
   const { user } = await fixture(t, [
     ...steps,
     ({ messages }) => {
@@ -711,14 +695,13 @@ test('Provider context keeps recent tool exchanges paired and remembers a redact
   const { result } = await client.chat('Checkout to PRIVATE TEST ADDRESS');
   assert.equal(result.kind, 'preview');
   assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
-  assert.equal((await client.chat('Show me Idli Sambar')).result.kind, 'options');
+  assert.equal((await client.chat('Order Idli Sambar')).result.kind, 'options');
 });
 
 test('Browsing preserves a pending order question and its constraints through a refinement', async t => {
   const { user } = await fixture(t, [
     say('What dish would you like?'),
     choose('search_restaurants', { dish_query: 'Medu Vada' }),
-    say('Which of these would you like?'),
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
     choose('add_to_cart', idli),
   ]);
@@ -735,9 +718,7 @@ test('Browsing preserves a pending order question and its constraints through a 
 test('New empty search clears old options without clearing active constraints', async t => {
   const { user, requests } = await fixture(t, [
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
-    say('Which of these would you like?'),
-    choose('search_restaurants', { dish_query: 'nonexistent menu item' }),
-    say('What dish would you like?'),
+    choose('search_restaurants', { dish_query: 'nonexistent menu item', question: 'What dish would you like?' }),
     choose('search_restaurants', { dish_query: 'Idli Sambar' }),
     choose('add_to_cart', idli),
   ]);
@@ -745,7 +726,7 @@ test('New empty search clears old options without clearing active constraints', 
   assert.equal((await client.chat('Show me Idli Sambar under ₹450')).result.kind, 'options');
   assert.equal((await client.chat('Do you have a nonexistent menu item?')).result.kind, 'clarification');
   assert.equal((await client.chat('The first one, please')).result.kind, 'clarification');
-  assert.equal(requests.length, 4);
+  assert.equal(requests.length, 2);
   assert.deepEqual((await client.cart()).items, []);
   const { result } = await client.chat('Add Idli Sambar');
   assert.equal(result.kind, 'preview', result.message);
@@ -766,6 +747,24 @@ test('A restaurant correction asks first and never substitutes another restauran
   const { result } = await client.chat('yes');
   assert.equal(result.kind, 'preview', result.message);
   assert.equal(result.preview.cart.restaurant.name, 'Dosa Junction 7');
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('Confirming a venue correction can resume a delegated meal without a second model decision', async t => {
+  const { user, requests } = await fixture(t, [
+    choose('search_restaurants', { query: 'Old Name 7', choose_for_me: true }),
+    rateLimited,
+  ]);
+  const client = await user({ allergens: ['peanut'] });
+  const question = await client.chat('Order from Old Name 7, let the chef choose under 200');
+  assert.equal(question.result.kind, 'clarification');
+  assert.deepEqual((await client.cart()).items, []);
+  const { result } = await client.chat('yes');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.equal(result.preview.cart.restaurant.id, 'R007');
+  assert.ok(result.preview.cart.total <= 200);
+  assert.ok(result.preview.cart.items.every(item => !item.allergens.includes('peanut')));
+  assert.equal(requests.length, 1);
   assert.deepEqual((await client.orders()).orders, []);
 });
 
@@ -793,4 +792,179 @@ test('A lost placement response reads the matching saved order and never places 
   assert.deepEqual((await client.orders()).orders.map(order => order.order_id), [result.order.order_id]);
   assert.equal(placements, 1);
   assert.equal(requests.length, 0);
+});
+
+const review = fields => choose('review_cart', { uncertain: false, ...fields });
+const meal = (items, filters = {}) => choose('prepare_cart', { items, ...filters });
+const pair = [
+  { dish_query: 'Idli Sambar', quantity: 2, source: 'a pair of idlis' },
+  { dish_query: 'Medu Vada', quantity: 1, source: 'one vada' },
+];
+const pairText = 'Please add a pair of idlis alongside one vada from Chaat Hub 1';
+
+for (const [words, dish_id, fields] of [
+  ['Keep the whole thing to a hundred rupees', 'D0005', { max_total: 100 }],
+  ['Exclude peanuts from this basket', 'D0010', { exclude_allergens: ['peanut'] }],
+  ['Only meat-free food this time', 'D0002', { diet: 'veg' }],
+  ['I need it here in a quarter hour', 'D0005', { max_eta_minutes: 15 }],
+]) {
+  test('Checkout enforces contextual requirements and preserves them on retry: ' + words, async t => {
+    const { user, requests } = await fixture(t, [({ tools }) => {
+      assert.deepEqual(tools.map(x => x.function.name), ['review_cart']);
+      return review(fields);
+    }]);
+    const client = await user({ diet: 'nonveg' });
+    const original = await client.add({ dish_id });
+    const previous = (await client.chat('checkout')).result.preview;
+    const { result } = await client.chat('Checkout. ' + words);
+    assert.equal(result.kind, 'unavailable');
+    assert.equal(requests.length, 1);
+    assert.equal((await client.chat('yes', previous.confirmation_id)).result.kind, 'unavailable');
+    assert.equal((await client.chat('checkout')).result.kind, 'unavailable');
+    assert.deepEqual(await client.cart(), original);
+    assert.deepEqual((await client.orders()).orders, []);
+  });
+}
+
+test('checkout cannot proceed when a condition is missing or unverifiable, then recovers on clarification', async t => {
+  const { user } = await fixture(t, [review({}), review({ exclude_allergens: ['sesame'] }), review({ max_total: 500 })]);
+  const client = await user();
+  await client.add(idli);
+  assert.equal((await client.chat('Checkout if you can meet my requirements')).result.kind, 'clarification');
+  assert.equal((await client.chat('checkout')).result.kind, 'clarification');
+  assert.equal((await client.chat('Checkout, exclude sesame')).result.kind, 'clarification');
+  assert.equal((await client.chat('checkout')).result.kind, 'clarification');
+  assert.equal((await client.chat('Actually, my only requirement is a cap of five hundred')).result.kind, 'preview');
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('One model decision builds a complete meal from live MCP data and asks once', async t => {
+  const { user, requests } = await fixture(t, [meal(pair)]);
+  const client = await user({ budget: 1200 });
+  const { result, events } = await client.chat(pairText);
+  assert.equal(result.kind, 'preview', result.message);
+  const cart = await client.cart();
+  assert.deepEqual(cart, result.preview.cart);
+  assert.equal(cart.restaurant.id, 'R001');
+  assert.deepEqual(cart.items.map(i => [i.name.split(' (')[0], i.quantity]), [['Idli Sambar', 2], ['Medu Vada', 1]]);
+  assert.equal(events.filter(e => e.type === 'tool' && e.data.name === 'add_to_cart' && e.data.status === 'running').length, 1);
+  assert.deepEqual((await client.orders()).orders, []);
+  assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
+  assert.equal(requests.length, 1);
+  assert.deepEqual((await client.orders()).orders[0].items, cart.items);
+});
+
+test('A plan with no affordable joint basket or no shared restaurant never saves a partial meal', async t => {
+  const { user } = await fixture(t, [meal(pair), meal([pair[0], { dish_query: 'Gulab Jamun', source: 'one sweet', quantity: 1 }])]);
+  const a = await user({ budget: 700 });
+  assert.equal((await a.chat(pairText)).result.kind, 'unavailable');
+  assert.deepEqual((await a.cart()).items, []);
+  const b = await user({ budget: 3000 });
+  assert.equal((await b.chat('Add a pair of idlis plus one sweet')).result.kind, 'unavailable');
+  assert.deepEqual((await b.cart()).items, []);
+});
+
+test('A single search cannot silently complete a request for two named dishes', async t => {
+  const { user } = await fixture(t, [choose('search_restaurants', { dish_query: 'Idli Sambar' }), choose('add_to_cart', idli)]);
+  const client = await user();
+  const { result } = await client.chat('Add Idli Sambar and Masala Dosa from Chaat Hub 1');
+  assert.equal(result.kind, 'clarification');
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('Quantity corrections keep the existing item even when phrased as a change of mind', async t => {
+  const { user } = await fixture(t, [choose('add_to_cart', { ...idli, quantity: 3, operation: 'set' })]);
+  const client = await user();
+  await client.add(idli);
+  const { result } = await client.chat('Make it three instead');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.deepEqual(result.preview.cart.items.map(x => [x.id, x.quantity]), [['D0013', 3]]);
+});
+
+test('A model can ground an unfamiliar quantity in a verbatim part of the request', async t => {
+  const { user } = await fixture(t, [meal([{ dish_query: 'Idli Sambar', source: 'a trio to share', quantity: 3 }])]);
+  const client = await user({ budget: 1500 });
+  const { result } = await client.chat('Order Idli Sambar from Chaat Hub 1, a trio to share.');
+  assert.equal(result.kind, 'preview', result.message);
+  assert.equal(result.preview.cart.items[0].quantity, 3);
+});
+
+test('A model can phrase its own clarification without claiming an action', async t => {
+  const { user } = await fixture(t, [say('Would you prefer something crunchy or a warming bowl of soup?')]);
+  const { result } = await (await user()).chat('Something nice');
+  assert.equal(result.message, 'Would you prefer something crunchy or a warming bowl of soup?');
+});
+
+test('Checkout provider failure leaves no approval or write path until clarification', async t => {
+  const { user, requests } = await fixture(t, [rateLimited]);
+  const client = await user();
+  const before = await client.add(idli);
+  const { result } = await client.chat('Checkout, but there is a limit on what I can spend');
+  assert.equal(result.kind, 'unavailable');
+  assert.equal((await client.chat('checkout')).result.kind, 'clarification');
+  assert.equal((await client.chat('yes')).result.kind, 'unavailable');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(await client.cart(), before);
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('Resolving an unknown ingredient preserves the other understood exclusions', async t => {
+  const { user } = await fixture(t, [
+    review({ exclude_allergens: ['peanuts', 'sesame'] }),
+    review({ exclude_allergens: ['soy'] }),
+  ]);
+  const client = await user();
+  await client.add({ dish_id: 'D0010' });
+  const first = await client.chat('Checkout, exclude peanuts and sesame');
+  assert.equal(first.result.kind, 'clarification');
+  const answer = await client.chat('By the second one I meant soy');
+  assert.equal(answer.result.kind, 'unavailable');
+  assert.match(answer.result.message, /peanut/i);
+  assert.deepEqual((await client.orders()).orders, []);
+});
+
+test('A complete meal uses cheaper variants when needed to fit the combined allowance', async t => {
+  const { user } = await fixture(t, [meal(pair)]);
+  const client = await user({ budget: 860 });
+  const { result } = await client.chat(pairText);
+  assert.equal(result.kind, 'preview', result.message);
+  assert.equal(result.preview.cart.total, 858);
+  assert.deepEqual(result.preview.cart.items.map(item => item.quantity), [2, 1]);
+});
+
+test('Relative quantity edits use the current cart and never change an ambiguous line', async t => {
+  const double = choose('adjust_quantity', { mode: 'multiply', quantity: 2, source: 'double that' });
+  const { user } = await fixture(t, [double, double]);
+  const client = await user({ budget: 2000 });
+  await client.add({ ...idli, quantity: 2 });
+  const { result } = await client.chat('Could you double that?');
+  assert.equal(result.preview.cart.items[0].quantity, 4);
+  const before = await client.add({ dish_id: 'D0007' });
+  assert.equal((await client.chat('Could you double that?')).result.kind, 'clarification');
+  assert.deepEqual(await client.cart(), before);
+});
+
+test('Incomplete, ungrounded or contradictory meal plans do not write a basket', async t => {
+  const { user } = await fixture(t, [
+    meal([{ dish_query: 'Medu Vada', quantity: 1, source: 'one Medu Vada' }]),
+    meal([{ dish_query: 'Idli Sambar', quantity: 3, source: 'three servings' }]),
+    meal([{ dish_query: 'Idli Sambar', quantity: 5, source: 'two Idli Sambar' }]),
+    meal([{ dish_query: 'Idli Sambar', quantity: 1, source: 'Idli Sambar' }]),
+  ]);
+  const client = await user({ budget: 5000 });
+  for (const text of ['Add one Medu Vada and two Idli Sambar', 'Please order Idli Sambar',
+    'Order two Idli Sambar', 'Idli Sambar?']) {
+    const { result } = await client.chat(text);
+    assert.equal(result.kind, 'clarification', text);
+    assert.deepEqual((await client.cart()).items, []);
+  }
+});
+
+test('A duplicate lookup terminates without a second MCP search or a third inference', async t => {
+  const search = choose('search_restaurants', { dish_query: 'Idli Sambar' });
+  const { user, requests } = await fixture(t, [search, search, rateLimited]);
+  const { result, events } = await (await user()).chat('Order Idli Sambar');
+  assert.equal(result.kind, 'options');
+  assert.equal(requests.length, 2);
+  assert.equal(events.filter(e => e.type === 'tool' && e.data.name === 'search_restaurants' && e.data.status === 'running').length, 1);
 });

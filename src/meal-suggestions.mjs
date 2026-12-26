@@ -18,7 +18,7 @@ export function mealSuggestions({ user, state, tools, now }) {
   const { label } = meal;
   const suggestions = [];
   // Wait for Genie to resolve any allergy question before showing dishes.
-  if (state.allergyQuestion) return { label, suggestions };
+  if (state.allergyQuestion || state.pendingReview) return { label, suggestions };
 
   const cart = tools.view_cart(user);
   const savedLimits = combineLimits(cart.limits, state.modelLimits ?? {});

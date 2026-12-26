@@ -11,12 +11,12 @@ function rates(env, prefix) {
 export function configuredModels(env = process.env) {
   return [
     {
-      key: env.GENIE_API_KEY?.trim(), base: env.GENIE_API_BASE ?? 'https://api.openai.com/v1',
-      model: env.GENIE_MODEL ?? 'gpt-4.1-mini', ...rates(env, 'GENIE'),
-    },
-    {
       key: env.GENIE_GOOGLE_API_KEY?.trim(), base: 'https://generativelanguage.googleapis.com/v1beta/openai',
       model: env.GENIE_GOOGLE_MODEL || 'gemini-3.5-flash-lite', ...rates(env, 'GENIE_GOOGLE'),
+    },
+    {
+      key: env.GENIE_API_KEY?.trim(), base: env.GENIE_API_BASE ?? 'https://api.openai.com/v1',
+      model: env.GENIE_MODEL ?? 'gpt-4.1-mini', ...rates(env, 'GENIE'),
     },
     {
       key: env.GENIE_NVIDIA_API_KEY?.trim(), base: 'https://integrate.api.nvidia.com/v1',

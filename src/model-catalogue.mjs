@@ -106,7 +106,7 @@ export function createCatalogue({ profile, command, edit, chatLimits, minRating,
       if (number) {
         const id = `R${number.padStart(3, '0')}`;
         const nearby = await call('search_restaurants', { ...filters, query: id, limit: pageSize });
-        restaurantSuggestion = nearby.restaurants.find(venue => venue.id === id && key(venue.name) !== requestedVenue)?.name;
+        restaurantSuggestion = nearby.restaurants.find(venue => venue.id === id && key(venue.name) !== requestedVenue);
       }
     }
     const venues = result.restaurants.filter(venue => (!cart.restaurant || venue.id === cart.restaurant.id)

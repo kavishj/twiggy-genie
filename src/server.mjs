@@ -4,7 +4,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { OAuth2Client } from 'google-auth-library';
 import { CommerceError, createCommerce } from './commerce.mjs';
-import { cities, diets, profileSchema, toolContracts } from './contracts.mjs';
+import { cities, diets, menuQuery, normalizeIdentifiers, profileSchema, toolContracts } from './contracts.mjs';
 import { runGenie } from './genie.mjs';
 import { createGenieTracer, safeDecision } from './genie-tracing.mjs';
 import { mealSuggestions } from './meal-suggestions.mjs';
@@ -164,7 +164,8 @@ export async function startServer({
   ];
   for (const [method, path, tool] of apiRoutes) {
     app[method](path, authenticate, (req, res) => {
-      const input = toolContracts[tool].input.parse({ ...req.body, ...req.params });
+      const args = tool === 'get_menu' ? menuQuery.parse(req.query) : normalizeIdentifiers(req.body);
+      const input = toolContracts[tool].input.parse({ ...args, ...req.params });
       res.status(tool === 'place_order' ? 201 : 200).json(commerce.tools[tool](req.user, input));
     });
   }
