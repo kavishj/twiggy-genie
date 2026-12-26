@@ -93,6 +93,7 @@ export function createCommerce(store, { now = Date.now, stageMs = 15_000, confir
       if (restaurant.city !== city || !restaurant.is_open || !matches(restaurant.cuisine, input.cuisine)
         || restaurant.rating < (input.min_rating ?? 0)) continue;
       const venueMatches = matches(`${restaurant.name} ${restaurant.cuisine} ${restaurant.id}`, input.query);
+      if (input.dish_query && !venueMatches) continue;
       const query = input.dish_query ?? (venueMatches ? undefined : input.query);
       const menu = filteredMenu(user, restaurant, { ...input, query: undefined, dish_query: query });
       if (menu.length) results.push({

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const runner = fileURLToPath(new URL('../scripts/eval.mjs', import.meta.url));
 const modelIdentity = { mode: 'model', provider: 'fixture.invalid', model: 'fixture-model' };
 
-async function runAgainst(t, mode, reportTurn) {
+async function runAgainst(t, mode, reportTurn, { disconnect = false, args = [] } = {}) {
   const accounts = new Map();
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -29,9 +29,16 @@ async function runAgainst(t, mode, reportTurn) {
       const result = body.text.includes('Spice House 7')
         ? { kind: 'clarification', message: 'Did you mean Dosa Junction 7?' }
         : { kind: 'unavailable', message: 'No match.' };
-      for (const [type, data] of [...reportTurn(body), ['result', result]]) {
+      for (const [type, data] of reportTurn(body)) {
         res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
       }
+      if (disconnect) {
+        res.write('event: result\ndata: ', () => {
+          setTimeout(() => res.destroy(), 25);
+        });
+        return;
+      }
+      res.write(`event: result\ndata: ${JSON.stringify(result)}\n\n`);
       res.end();
     } else {
       res.writeHead(404).end();
@@ -41,7 +48,7 @@ async function runAgainst(t, mode, reportTurn) {
   await once(server, 'listening');
   t.after(() => new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve())));
   const base = `http://127.0.0.1:${server.address().port}`;
-  return new Promise(resolve => execFile(process.execPath, [runner, '--mode', mode], {
+  return new Promise(resolve => execFile(process.execPath, [runner, '--mode', mode, ...args], {
     env: { ...process.env, EVAL_BASE_URL: base, EVAL_DELAY_MS: '0' },
   }, (error, stdout, stderr) => {
     const summaryStart = stdout.indexOf('\n{');
@@ -58,6 +65,19 @@ test('the model report rejects a switch to rules on a follow-up', async t => {
   assert.equal(response.code, 1);
   assert.match(response.stdout + response.stderr, /expected model.*rules/i);
   assert.equal(response.summary.executionErrors, 1);
+});
+
+test('a broken chat stream preserves the trace and decisions already received', async t => {
+  const traceId = '550e8400-e29b-41d4-a716-446655440001';
+  const response = await runAgainst(t, 'model', () => [
+    ['mode', { ...modelIdentity, traceId }],
+    ['usage', { inputTokens: 10, outputTokens: 2, cost: 0.01 }],
+    ['decisions', { steps: [{ code: 'matches', count: 3 }] }],
+  ], { disconnect: true, args: ['--case', '1'] });
+  assert.equal(response.code, 1);
+  assert.equal(response.summary.executionErrors, 1);
+  assert.equal(response.summary.modelUsageEvents, 1);
+  assert.match(response.stdout, new RegExp(`case 1 turn 1  trace=${traceId} > matches=3`));
 });
 
 test('a model label alone cannot produce a live evaluation report', async t => {

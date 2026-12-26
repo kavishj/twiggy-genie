@@ -32,6 +32,7 @@ function safeQuestion(text, hasOptions = false) {
 
 export async function runModelGenie({ text, request, user, state, call, emit, inference, signal, preview }) {
   const { intent, browse, chosen, ambiguous, checkout, canAdd, goal, pendingEdit } = request;
+  const delegated = goal === 'choose_for_user';
   state.modelLimits = combineLimits(state.modelLimits ?? {}, limitsFromIntent(intent));
   state.modelRating = Math.max(state.modelRating ?? 0, intent.rating ?? 0);
   if (ambiguous) {
@@ -67,17 +68,20 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
   });
   const transcript = modelTranscript({ state, profile: user.profile, text, facts: behavior });
   const loop = createModelTurn({ transcript, inference, signal, emit, action: intent.action,
-    browse, cartEdit: Boolean(canAdd || edit || intent.action === 'clear') });
+    browse, delegated, cartEdit: !delegated && Boolean(canAdd || edit || intent.action === 'clear') });
   let failure;
   let rejectedWrite;
   let attemptedWrite;
   let savedCart;
   let tracked;
   let consultedTool = false;
+  let lookupInput;
 
   async function search(name, input) {
     cart ??= await readCart();
-    return catalogue.search(cart, name, input);
+    const result = await catalogue.search(cart, name, input);
+    lookupInput = input;
+    return result;
   }
 
   async function writeCart(input) {
@@ -144,9 +148,9 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
       await search('search_restaurants', {});
     }
     const offered = catalogue.offered;
-    if (!savedCart && !rejectedWrite && goal === 'choose_for_user' && offered.length) {
+    if (!savedCart && !rejectedWrite && delegated && offered.length) {
       emit('decision', { code: 'verified_selection' });
-      await writeCart({ operation: 'add', dish_id: offered[0].dish.id });
+      await writeCart({ ...lookupInput, operation: 'add', dish_id: offered[0].dish.id });
     }
     if (savedCart) {
       delete state.question;
@@ -247,7 +251,11 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
         if (name === 'track_order' && intent.action === 'track') return reply('unavailable', error.message);
         result = { error: { code: error.code } };
       }
+      consultedTool = true;
       if (savedCart) return await terminal('');
+      // This customer delegated the choice. The live shortlist is enough to
+      // prepare a preview without spending another provider request.
+      if (delegated && catalogue.offered.length) return await terminal('');
       const restaurantSuggestion = catalogue.suggestion;
       if (restaurantSuggestion) {
         state.question = { ...intent, restaurant: undefined };
@@ -255,7 +263,6 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
         const message = `I couldn’t find ${intent.restaurant}. Did you mean ${restaurantSuggestion}?`;
         return reply('clarification', message);
       }
-      consultedTool = true;
       transcript.record(decision, result);
     }
   } catch (error) {
@@ -264,9 +271,8 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
       return reply('clarification', cartChangedQuestion, { cart: current });
     }
     if (savedCart) {
-      emit('decision', { code: attemptedWrite ? 'write_uncertain' : failure === 'MODEL_RATE_LIMIT'
-      ? 'provider_limit' : failure === 'INVALID_MODEL_RESPONSE' ? 'invalid_decision' : 'provider_failure' });
-    delete state.preview;
+      emit('decision', { code: 'preview_failed' });
+      delete state.preview;
       failure = 'PREVIEW_FAILED';
       const detail = knownRejection(error) ? error.message : 'I couldn’t prepare a checkout preview. Say “checkout” to try again.';
       const saved = savedCart.items.map(item => `${item.quantity} × ${item.name}`).join(', ');
@@ -282,6 +288,11 @@ export async function runModelGenie({ text, request, user, state, call, emit, in
     else if (error?.code === 'invalid_stream' || error?.code === 'incomplete_stream') failure = 'INVALID_MODEL_RESPONSE';
     else if (['MODEL_LIMIT', 'INVALID_MODEL_RESPONSE'].includes(error?.message)) failure = error.message;
     else failure = 'MODEL_UNAVAILABLE';
+    const decisions = {
+      TOOL_OUTCOME_UNKNOWN: 'write_uncertain', MODEL_RATE_LIMIT: 'provider_limit', MODEL_TIMEOUT: 'provider_timeout',
+      INVALID_MODEL_RESPONSE: 'invalid_decision', MODEL_LIMIT: 'decision_limit', TURN_ABORTED: 'turn_aborted',
+    };
+    emit('decision', { code: decisions[failure] ?? 'provider_failure' });
     delete state.preview;
     if (attemptedWrite?.name === 'cancel_order') {
       const order = await call('track_order', { order_id: attemptedWrite.orderId }, { verify: true }).catch(() => undefined);

@@ -93,6 +93,8 @@ export function createCatalogue({ profile, command, edit, chatLimits, minRating,
       const { restaurant, dishes } = result;
       checked(restaurant.is_open && restaurant.city === profile.city, 'VENUE_UNAVAILABLE', 'That restaurant is unavailable for delivery.');
       checked(!cart.restaurant || restaurant.id === cart.restaurant.id, 'MIXED_RESTAURANTS', 'Order from one restaurant per cart.');
+      checked(!command.restaurant || key(restaurant.name) === key(command.restaurant),
+        'WRONG_RESTAURANT', 'Use the restaurant requested by the customer.');
       if (restaurant.rating < filters.min_rating) return { restaurant: publicVenue(restaurant), dishes: [] };
       for (const dish of dishes) record(dish, restaurant);
       return { restaurant: publicVenue(restaurant), dishes: dishes.map(publicDish) };

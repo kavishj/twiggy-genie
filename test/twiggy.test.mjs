@@ -119,6 +119,22 @@ test('meal suggestions follow India time and only show dishes the customer can b
   assert.deepEqual((await request(path, null, client.token).then(response => response.json())).suggestions, []);
 });
 
+test('MCP search keeps a restaurant filter when a dish is also specified', async () => {
+  const client = await user();
+  const result = await client.call('search_restaurants', { query: 'R001', dish_query: 'Idli Sambar', limit: 1 });
+  assert.deepEqual(result.restaurants.map(venue => venue.id), ['R001']);
+  assert.deepEqual(await client.call('search_restaurants', { query: 'R007', dish_query: 'Idli Sambar' }),
+    { restaurants: [] });
+});
+
+test('Keyless Genie shows availability without adding the dish', async () => {
+  const client = await user();
+  const result = await send(client.token, 'Do you have Idli Sambar?');
+  assert.equal(result.kind, 'options', result.message);
+  assert.ok(result.options.some(({ dish }) => dish.name.includes('Idli Sambar')));
+  assert.deepEqual((await client.call('view_cart')).items, []);
+});
+
 test('cart writes reject profile and request-specific diet, allergies, closed restaurants and budget violations', async () => {
   const client = await user({ budget: 300 });
   await rejectsCode(add(client), 'BUDGET_EXCEEDED');

@@ -105,14 +105,21 @@ test('Genie uses native model decisions and previews the basket saved through MC
   assert.deepEqual((await client.orders()).orders.map(order => order.order_id), [approved.result.order.order_id]);
 });
 
-test('An explicit order for something spicy gets a verified preview when the model stops after search', async t => {
-  const { user } = await fixture(t, [
-    choose('search_restaurants', { query: 'spicy', max_eta_minutes: 30, max_price: 300, min_spice_level: 3 }),
-    say('I couldn’t find anything to add.'),
+test('A delegated order gets a preview after one model decision, even when subsequent requests would be rate-limited', async t => {
+  const { user, requests } = await fixture(t, [
+    ({ tools }) => {
+      assert.deepEqual(tools.map(tool => tool.function.name), ['search_restaurants', 'get_menu']);
+      return choose('search_restaurants', {
+        query: 'spicy', max_eta_minutes: 30, max_price: 300, min_spice_level: 3, diet: 'veg', exclude_allergens: ['peanut'],
+      });
+    },
+    rateLimited,
   ]);
   const client = await user({ allergens: ['peanut'] });
-  const { result } = await client.chat('order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian');
+  const { result, events } = await client.chat('order something spicy under 300 that arrives in 30 minutes, no peanuts, I am vegetarian');
   assert.equal(result.kind, 'preview', result.message);
+  assert.deepEqual(events.filter(event => event.type === 'tool' && event.data.status === 'running').map(event => event.data.name),
+    ['view_cart', 'search_restaurants', 'add_to_cart', 'preview_order']);
   const { cart } = result.preview;
   assert.equal(cart.items.length, 1);
   assert.ok(cart.items[0].spice_level >= 4);
@@ -121,6 +128,7 @@ test('An explicit order for something spicy gets a verified preview when the mod
   assert.ok(cart.total <= 300 && cart.eta_minutes <= 30);
   assert.deepEqual((await client.orders()).orders, []);
   assert.equal((await client.chat('yes', result.preview.confirmation_id)).result.kind, 'placed');
+  assert.equal(requests.length, 1);
 });
 
 test('A delegated meal gets one verified preview and a correlated, sanitized decision trace', async t => {
@@ -132,7 +140,7 @@ test('A delegated meal gets one verified preview and a correlated, sanitized dec
     },
   });
   const { user } = await fixture(t, [
-    choose('search_restaurants', { query: 'light jain lunch' }), say('Here are your options.'),
+    choose('search_restaurants', { query: 'light jain lunch', max_total: 400 }),
   ], { tracer });
   const client = await user({ city: 'Mumbai', diet: 'jain', budget: 500 });
   const { result, events } = await client.chat('Get me a light Jain lunch');
@@ -141,6 +149,7 @@ test('A delegated meal gets one verified preview and a correlated, sanitized dec
   assert.deepEqual(cart, result.preview.cart);
   assert.equal(cart.items.length, 1);
   assert.ok(cart.items[0].jain_friendly && cart.items[0].spice_level <= 2);
+  assert.equal(cart.limits.max_total, 400);
   assert.deepEqual((await client.orders()).orders, []);
   const [root] = await recorded.promise;
   assert.equal(events.find(event => event.type === 'mode').data.traceId, root.id);
@@ -199,6 +208,21 @@ test('An unavailable named dish never gets replaced by an arbitrary catalogue re
   const client = await user({ city: 'Delhi', diet: 'nonveg', budget: 5000 });
   const { result } = await client.chat('Chicken biryani for two');
   assert.equal(result.kind, 'unavailable');
+  assert.deepEqual((await client.cart()).items, []);
+});
+
+test('Genie withholds results when the model looks up the wrong restaurant', async t => {
+  const { user } = await fixture(t, [
+    choose('get_menu', { restaurant_id: 'R001' }),
+    ({ messages }) => {
+      const result = JSON.parse(messages.findLast(entry => entry.role === 'tool').content);
+      assert.equal(result.error.code, 'WRONG_RESTAURANT');
+      return say('Here is what I found.');
+    },
+  ]);
+  const client = await user();
+  const { result } = await client.chat('Show me Idli Sambar options from Dosa Junction 7');
+  assert.equal(result.kind, 'unavailable', result.message);
   assert.deepEqual((await client.cart()).items, []);
 });
 
@@ -433,6 +457,9 @@ test('A completed cart save remains known when the checkout preview fails', asyn
   assert.match(result.message, /saved with 1 × Idli Sambar/);
   assert.deepEqual(result.cart, await client.cart());
   assert.equal(events.find(event => event.type === 'usage')?.data.error, 'PREVIEW_FAILED');
+  const decisions = events.find(event => event.type === 'decisions').data.steps.map(step => step.code);
+  assert.ok(decisions.includes('preview_failed'));
+  assert.ok(!decisions.includes('write_uncertain'));
   assert.equal((await client.chat('yes')).result.kind, 'unavailable');
   blockPreview = false;
   assert.equal((await client.chat('checkout')).result.kind, 'preview');

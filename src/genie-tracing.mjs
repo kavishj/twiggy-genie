@@ -11,7 +11,7 @@ const decisions = new Set([
   'clarify_first', 'browse', 'choose_for_user', 'specific_order', 'cart_edit', 'checkout', 'lookup',
   'model_text', 'normalized_search', 'corrected_model_filter', 'required_search', 'retry_search', 'search_filters', 'matches',
   'verified_selection', 'no_matches', 'need_selection', 'guard_rejected', 'invalid_decision',
-  'provider_limit', 'provider_failure', 'write_uncertain',
+  'provider_limit', 'provider_timeout', 'provider_failure', 'write_uncertain', 'preview_failed', 'decision_limit', 'turn_aborted',
   ...Object.keys(toolContracts).flatMap(name => ['model_', 'called_', 'failed_'].map(prefix => prefix + name)),
   ...['preview', 'high_value', 'placed', 'cart', 'options', 'clarification', 'declined', 'unavailable',
     'tracking', 'cancelled'].map(kind => 'result_' + kind),

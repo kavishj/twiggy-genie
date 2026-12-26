@@ -1,6 +1,6 @@
 import { CommerceError } from './commerce.mjs';
 import { maxCartQuantity } from './contracts.mjs';
-import { affirmative, negative, parseIntent } from './intent.mjs';
+import { affirmative, explicitlyBrowsing, negative, parseIntent } from './intent.mjs';
 import { parseAllergenList, readIngredientExclusions } from './allergy-intent.mjs';
 import { cartChangedQuestion, resolveCartEdit } from './cart-edit.mjs';
 import { additionsWithin, combineLimits, effectiveLimits, limitsFromIntent, mergeIntentLimits } from './cart-restrictions.mjs';
@@ -141,25 +141,28 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
       emit('decision', { code: request.goal });
       return await runModelGenie({ text, user, state, request, call, emit, inference, signal, preview });
     }
-    delete state.restaurantSuggestion;
-    delete state.cartEdit;
-    if (state.question && intent.action === 'order') {
+    const browse = intent.action === 'browse' || explicitlyBrowsing(text);
+    if (!browse) {
+      delete state.restaurantSuggestion;
+      delete state.cartEdit;
+    }
+    if (!browse && state.question && intent.action === 'order') {
       const previous = state.question;
       intent = { ...previous, ...blank(intent), ...mergeIntentLimits(previous, intent) };
     }
-    delete state.question;
+    if (!browse) delete state.question;
     const hasExplicitExclusion = !intent.allergy && intent.excluded.length > 0;
     intent.excluded = union(intent.excluded, state.allergens ?? []);
     if (intent.action === 'track') {
       const order = await call('track_order', blank({ order_id: intent.orderId }));
       return reply('tracking', `Your order from ${order.restaurant.name} is ${orderStatus(order.status)}.`, { order });
     }
-    if (intent.action === 'cancel') {
+    if (intent.action === 'cancel' && !browse) {
       const tracked = await call('track_order', blank({ order_id: intent.orderId }));
       const order = await call('cancel_order', { order_id: tracked.order_id });
       return reply('cancelled', `Your order from ${order.restaurant.name} was cancelled.`, { order });
     }
-    if (intent.action === 'clear') {
+    if (intent.action === 'clear' && !browse) {
       const cart = await call('add_to_cart', { operation: 'clear' });
       return reply('cart', 'Your cart is empty.', { cart });
     }
@@ -167,10 +170,10 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
     if (intent.action === 'view') {
       return reply('cart', cart.items.length ? `${cartLine(cart)}. Total ${rupees(cart.total)}.` : 'Your cart is empty.', { cart });
     }
-    if (/\b(?:check\s*out|preview (?:my |the )?order|place (?:my |the )?order)\b/i.test(text) && cart.items.length) {
+    if (!browse && /\b(?:check\s*out|preview (?:my |the )?order|place (?:my |the )?order)\b/i.test(text) && cart.items.length) {
       return await preview(intent.excluded);
     }
-    const resolvedEdit = resolveCartEdit(cart, intent, text, pendingEdit);
+    const resolvedEdit = !browse && resolveCartEdit(cart, intent, text, pendingEdit);
     if (resolvedEdit) {
       if (resolvedEdit.question) {
         state.cartEdit = resolvedEdit.pending;
@@ -209,7 +212,7 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
       || intent.minSpice || intent.maxSpice || intent.diet || intent.budget || intent.eta
       || hasExplicitExclusion);
     if (!specific()) {
-      state.question = intent;
+      if (!browse) state.question = intent;
       return reply('clarification', 'What sounds good today—a particular dish or a cuisine?');
     }
 
@@ -258,7 +261,7 @@ export async function runGenie({ text, confirmationId, user, state, call, emit, 
       const detail = intent.restaurant ? ` at ${intent.restaurant}` : '';
       return reply('unavailable', `I couldn’t find ${intent.dish ?? 'a dish'}${detail} that matches your delivery area and preferences. Would you like to try another dish?`);
     }
-    if (intent.action === 'browse') {
+    if (browse) {
       const options = candidates.slice(0, 4);
       return reply('options', options.map(({ dish, venue }) =>
         `${dish.name} · ${venue.name} · ${rupees(dish.price)} · ${dish.eta_minutes} min`).join('\n'), { options });

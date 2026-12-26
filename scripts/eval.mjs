@@ -67,7 +67,7 @@ function verifyMode(events) {
   identity = { provider, model: label.model };
 }
 
-async function request(path, { token, body } = {}) {
+async function request(path, { token, body, timeoutMs = 10_000 } = {}) {
   const response = await fetch(`${base}${path}`, {
     method: body ? 'POST' : 'GET',
     headers: {
@@ -76,6 +76,7 @@ async function request(path, { token, body } = {}) {
       ...(process.env.EVAL_TOKEN_KEY ? { 'X-Twiggy-Eval-Key': process.env.EVAL_TOKEN_KEY } : {}),
     },
     body: body && JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   if (!response.ok) throw new Error(`${path}: HTTP ${response.status} ${await response.text()}`);
   return response;
@@ -96,22 +97,32 @@ async function savedState(token) {
   };
 }
 
+async function readChatEvents(response, events) {
+  let pending = '';
+  for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+    pending += chunk;
+    const frames = pending.split(/\r?\n\r?\n/);
+    pending = frames.pop();
+    for (const frame of frames) {
+      const type = frame.match(/^event: (.+)$/m)?.[1];
+      const payload = frame.match(/^data: (.+)$/m)?.[1];
+      if (type && payload) events.push({ type, data: JSON.parse(payload) });
+    }
+  }
+}
+
 async function runTurn(token, text, confirmationId = null) {
   const events = [];
   let result;
   let error;
   try {
-    const response = await request('/api/genie/chat', { token, body: { text, confirmation_id: confirmationId } });
-    for (const frame of (await response.text()).split(/\r?\n\r?\n/)) {
-      const type = frame.match(/^event: (.+)$/m)?.[1];
-      const payload = frame.match(/^data: (.+)$/m)?.[1];
-      if (type && payload) events.push({ type, data: JSON.parse(payload) });
-    }
-    result = events.findLast(event => event.type === 'result')?.data;
-    if (!result) error = events.findLast(event => event.type === 'error')?.data.message ?? 'No chat result';
+    const response = await request('/api/genie/chat', { token, body: { text, confirmation_id: confirmationId }, timeoutMs: 50_000 });
+    await readChatEvents(response, events);
   } catch (cause) {
     error = cause.message;
   }
+  result = events.findLast(event => event.type === 'result')?.data;
+  if (!result && !error) error = events.findLast(event => event.type === 'error')?.data.message ?? 'No chat result';
   // Read both persisted resources even when the chat stream fails after a write.
   const saved = await savedState(token);
   if (error) saved.errors.unshift(error);
