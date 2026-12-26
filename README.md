@@ -4,6 +4,16 @@ Twiggy Genie is a simulated food ordering app for six Indian cities. Its web cha
 
 After sign-in, the chat welcome screen suggests dishes for the current meal in India time. Suggestions come from the catalogue and respect the delivery profile and remaining cart budget. Select a dish to browse it in Genie.
 
+## Live demo login
+
+Open the [Railway demo](https://twiggy-genie-production-d570b926.up.railway.app) and choose **Sign in**. Use the email and password below.
+
+| Email | Password |
+| --- | --- |
+| `reviewer@twiggy-demo.example` | `TwiggyDemo-Review-2026!` |
+
+This public account is shared across reviewers. Its cart, profile, and simulated orders can change as other reviewers try the app. Create your own test account for an empty cart and a separate order history. Use a fictional delivery address.
+
 ## Run locally
 
 Requires Node.js 24 or newer.
