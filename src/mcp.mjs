@@ -3,7 +3,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { CommerceError } from './commerce.mjs';
-import { toolContracts } from './contracts.mjs';
+import { normalizeIdentifiers, toolContracts } from './contracts.mjs';
 
 export async function handleMcp(req, res, commerce, store) {
   const server = new McpServer({ name: 'Twiggy', version: '1.0.0' }, {
@@ -33,18 +33,23 @@ export async function handleMcp(req, res, commerce, store) {
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   res.on('close', () => { void server.close().catch(console.error); });
   await server.connect(transport);
-  await transport.handleRequest(req, res, req.body);
+  const message = req.body;
+  if (message?.method === 'tools/call' && message.params?.arguments) {
+    message.params.arguments = normalizeIdentifiers(message.params.arguments);
+  }
+  await transport.handleRequest(req, res, message);
 }
 
-export async function connectTwiggy(url, token) {
+export async function connectTwiggy(url, token, options) {
   const client = new Client({ name: 'Twiggy Genie', version: '1.0.0' });
   await client.connect(new StreamableHTTPClientTransport(new URL(url), {
     requestInit: { headers: { Authorization: `Bearer ${token}` } },
-  }));
+    fetch: options?.fetch,
+  }), { timeout: 6000, signal: options?.signal });
   return {
     listTools: () => client.listTools(),
-    async call(name, args = {}) {
-      const result = await client.callTool({ name, arguments: args });
+    async call(name, args = {}, options) {
+      const result = await client.callTool({ name, arguments: args }, undefined, options);
       if (result.isError) {
         const raw = result.content.find(content => content.type === 'text')?.text;
         let info;
